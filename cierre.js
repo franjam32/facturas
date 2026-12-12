@@ -25,7 +25,27 @@ const possibleEmail=s=>/^[\w.+-]+@[\w.-]+\.[a-z]{2,}$/i.test(s);
 const today=()=>new Date().toLocaleDateString('sv-SE');
 const letters=s=>norm(s).split(',').map(x=>x.trim()).filter(Boolean);
 const tokens=(text,words)=>words.filter(w=>new RegExp('(^|[^a-z0-9])'+w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+(w.length<=3?'(?![a-z])':'')).test(text));
-const splitConcepts=s=>String(s||'').split(/;(?=\s*[^|;]*\|)|\n(?=[^|;\n]+\|[^|;]+\|[^|;]+\|)/).map(v=>v.trim()).filter(Boolean);
+// Invoices use a semicolon after a completed set of fields. A newline may
+// be part of the description (for example a course with travel included).
+function splitConcepts(raw){
+ const chunks=String(raw||'').trim().split(/;|\r?\n/),lines=[];
+ let buffer='';
+ for(const part of chunks){
+   if(buffer && /\|[^|]*\|[^|]*\|[^|]*$/.test(buffer)){lines.push(buffer.trim());buffer=''}
+   buffer+=(buffer?' ':'')+part.trim();
+ }
+ if(buffer.trim())lines.push(buffer.trim());
+ return lines;
+}
+const matchingName=s=>norm(s).replace(/[^a-z0-9]/g,'');
+function directory(g){
+ const matches=DB.clientes.filter(c=>nif(c.NIF)&&nif(c.NIF)===g.id);
+ const named=DB.clientes.filter(c=>matchingName(c.NombreCliente)===matchingName(g.name)&&
+   (!nif(c.NIF)||g.id.startsWith('nombre-')||nif(c.NIF)===g.id));
+ const pool=matches.some(c=>c.Email)?matches:named;
+ const addresses=[...new Set(pool.map(c=>norm(c.Email)).filter(possibleEmail))];
+ return addresses.length===1?addresses[0]:'';
+}
 const stamp=f=>JSON.stringify([f.NoFactura,f.Concepto,f.BaseImponible,f.Total,f.Horas,f.Fecha]);
 function parseRules(t){
  return t.rules.split('\n').filter(l=>l.trim()).map(l=>{
@@ -34,6 +54,16 @@ function parseRules(t){
    return {name,h:num(h),words:letters(words)};
  });
 }
+// Only split a bundled price if the description supplies an explicit
+// travel total or an unambiguous distance and unit price.
+function travelAmount(s,amount){
+ if(!(amount>0))return 0;
+ const total=s.match(/\b(?:total (?:de )?)?(?:kilometraje|desplazamiento|gastos de viaje|km)\s*[:=]\s*(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur)/);
+ const rate=[...s.matchAll(/\b(\d+(?:[.,]\d+)?)\s*km\s*[x×*]\s*(?:(\d+)\s*[x×*]\s*)?(0[.,]\d+)\s*€\s*\/\s*km\b/g)];
+ if(/peaje|peaxe|dieta|parking|ida y vuelta|aparcamiento/.test(s)||(!total&&rate.length!==1))return 0;
+ const value=total?cents(total[1]):Math.round(num(rate[0][1])*num(rate[0][2]||1)*num(rate[0][3])*100);
+ return value>0&&value<amount?value:0;
+}
 function analyze(f,t,fixes){
  const rules=parseRules(t),lines=splitConcepts(f.Concepto);
  if(!lines.length)lines.push('Sin concepto');
@@ -41,22 +71,25 @@ function analyze(f,t,fixes){
  const errors=[];
  const items=lines.map((l,i)=>{
    const [d,q,p,b]=l.split('|'),desc=d.trim(),s=norm(d);
-   const match=rules.filter(r=>tokens(s,r.words).length);
+   const matches=rules.filter(r=>tokens(s,r.words).length);
+   const specific=matches.filter(r=>r.name!=='Otra formación');
+   const match=specific.length?specific:matches;
    const cost=tokens(s,letters(t.expenses));
-   const expense=cost.some(w=>s.startsWith(w))||(!match.length&&cost.length);
-   const explicit=[...s.matchAll(/\b(\d{1,3}(?:[.,]\d+)?)\s*(?:h|hrs?|horas?)\b/g)].map(m=>num(m[1]));
+   const expense=cost.some(w=>s.startsWith(w))||(!match.length&&cost.length&&!/\b(impart|taller|sesion|charla|xornada|formativ|curso)/.test(s));
+   const explicit=[...s.matchAll(/\b(\d{1,3}(?:[.,]\d+)?)\s*(?:h|hrs?|horas?)\b(?:\s*(\d{1,2})\s*min)?/g)].map(m=>num(m[1])+(Number(m[2]||0)/60));
    const count=Number(s.match(/\b(\d+)\s*(?:sesiones|sesions|cursos|talleres|grupos)\b/)?.[1]||1);
    const value=cents(b??p);
-   const amount=Number.isFinite(value)?value:lines.length===1&&p==null?base:NaN;
+   const amount=Number.isFinite(value)?value:lines.length===1?base:NaN;
    const kind=expense?'Gasto':match[0]?.name||'Revisar';
    const fixed=fixes?.[i];
    const rawHours=lines.length===1?num(f.Horas):NaN;
    const known=rawHours>0&&rawHours!==1;
    const automatic=explicit[0]||(known?rawHours:0);
    const h=automatic||count*(match[0]?.h||0);
-   const doubtful=kind==='Revisar'||(!expense&&(match.length>1||cost.length>0||explicit.length>1||
-     (rawHours>0&&explicit[0]&&rawHours!==explicit[0])||(!automatic&&num(q)>1)||/tutoriza|expediente|facturaci[oó]n parcial/.test(s)));
-   const row={desc,kind,amount,count:expense?0:count,h:expense?0:h,source:expense?'Económico':automatic?'Registrado':'Estimado',review:doubtful,...fixed};
+   const doubtful=kind==='Revisar'||(!expense&&(match.length>1||explicit.length>1||
+     (known&&explicit[0]&&rawHours!==explicit[0])||(!automatic&&num(q)>1&&num(q)!==h)||/tutoriza|expediente|facturaci[oó]n parcial/.test(s)));
+   const included=!expense&&lines.length===1&&!fixed?travelAmount(s,amount):0;
+   const row={desc,kind,amount,extra:included,count:expense?0:count,h:expense?0:h,source:expense?'Económico':automatic?'Registrado':'Estimado',review:doubtful,...fixed};
    if(row.kind==='Gasto'){row.extra=0;row.h=row.count=0;row.source='Económico'}
    if(row.kind!=='Gasto'&&row.extra){row.amount-=row.extra;}
    if(!Number.isSafeInteger(row.amount))errors.push('Importe por desglosar');
@@ -153,8 +186,8 @@ function collect(y){
  }
  return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name)).map(g=>{
    const t=template(g),p=store[y+'_'+g.id]||{};
-   const contacts=DB.clientes.filter(c=>nif(c.NIF)&&nif(c.NIF)===g.id);
-   g.email=String(t.email??(contacts.length===1?contacts[0].Email||'':'')).trim();
+   g.directory=directory(g);
+   g.email=String(t.email||g.directory).trim();
    g.state=p.state||localStorage.getItem('fja_cierre_'+y+'_'+g.id.toUpperCase())||'Pendiente';
    if(g.state==='Revisado')g.state='Cerrado';if(g.state==='Sin enviar')g.state='Pendiente';
    g.invoices=g.fs.sort((a,b)=>String(a.Fecha).localeCompare(String(b.Fecha))).map(f=>analyze(f,t,p.fixes?.[stamp(f)]));
@@ -206,7 +239,7 @@ function editor(g){
  const t=g?template(g):{...defaults,...store.global};
  const editable=g?{contact:'Nombre de contacto',email:'Correo de destino',...fields}:fields;
  main.innerHTML=bar()+`<div class="card"><h2>${g?esc(g.name):'Plantilla general y reglas de cálculo'}</h2>
- <p>${g?'Los campos personalizados prevalecen para este cliente. Los demás heredan la plantilla general.':'Aplica a todos los ejercicios. Los cambios en reglas no sobrescriben correcciones manuales.'}</p>
+ <p>${g?'Deja vacío el correo para usar el de Clientes. Una dirección distinta se guarda solo en el cierre.':'Aplica a todos los ejercicios. Los cambios en reglas no sobrescriben correcciones manuales.'}</p>
  <p class="warn">Campos dinámicos · {contacto} {empresa} {año} {cursos} {horas} {alumnos_estimados} {importe} {fecha_cierre} {firma}. El importe es el neto. Evita datos económicos en el modelo formativo.</p>
  <div class="grid">${Object.entries(editable).map(([k,label])=>{
  let v=k==='email'?g.email:t[k]??'';
@@ -221,6 +254,7 @@ function readEditor(){
  obj[k]=e.type==='checkbox'?e.checked:e.type==='number'?num(e.value):e.value.trim();
  }
  if(!(obj.avg>=0&&Number.isInteger(obj.avg))||!obj.title||!obj.body||!obj.subject||!parseRules(obj).length)throw Error('Revisa la media, el título, el mensaje, el asunto y las reglas.');
+ if(current&&norm(obj.email)===norm(current.directory))delete obj.email;
  if(current)for(const k of Object.keys(fields))if(obj[k]===({...defaults,...store.global})[k])delete obj[k];
  return obj;
 }
@@ -229,14 +263,20 @@ function fill(g){
  const tags={empresa:g.name,contacto:t.contact||g.name,año:year,cursos:g.count,horas:g.h,alumnos_estimados:g.est,importe:money(g.net),fecha_cierre:fmtDate(cut),firma:signature};
  return Object.fromEntries(Object.entries(t).map(([k,v])=>[k,typeof v==='string'?v.replace(/\{(\w+|año)\}/g,(m,k)=>tags[k]??m):v]));
 }
+function loadGoogle(){
+ if(!window.google?.accounts&&!document.getElementById('fja-gis')){
+  const s=document.createElement('script');s.id='fja-gis';s.src='https://accounts.google.com/gsi/client';s.onerror=()=>{s.remove();notice('No se pudo cargar Google. Reintenta la conexión.')} ;document.head.append(s);
+ }
+}
 function detail(){
+ loadGoogle();
  tab='detail';const g=current,p=prefs(g),t=fill(g);
  const types=[...new Set([...parseRules(t).map(r=>r.name),'Otra formación','Gasto','Revisar'])];
  main.innerHTML=bar()+`<div class="card"><h2>${esc(g.name)}</h2><p>${esc(g.email||'Sin correo')} · ${esc(t.mode)} · Hasta ${esc(fmtDate(cut))}</p>
- <div class="bar">${btn('personal','Personalizar textos y contacto')}${btn('preview','Ver PDF')}${btn('pdf','Descargar PDF')}${btn('single','Preparar correo',true)}</div>
- ${g.errors.length?'<p class="warn">'+g.errors.map(esc).join('<br>')+'</p>':'<b>Importes conciliados · diferencia 0,00 €</b>'}</div>`+
+ <div class="bar">${btn('personal','Personalizar textos y contacto')}${btn('preview','Ver PDF')}${btn('pdf','Descargar PDF')}${btn('self','Enviarme prueba')}${btn('single','Preparar correo',true)}</div>
+ ${g.errors.length?'<p class="warn">'+'Puedes ver el borrador y enviártelo. El envío al cliente requiere revisar lo siguiente.<br>'+g.errors.map(esc).join('<br>')+'</p>':'<b>Importes conciliados · diferencia 0,00 €</b>'}</div>`+
  metrics([['Cursos',g.count],['Horas',g.h],['Participaciones est.',g.est],['Formación',money(g.training)],['Otros conceptos',money(g.fees)],['Base',money(g.base)],['Neto',money(g.net)],['Pendiente',money(g.due)]])+
- `<div class="card"><h3>Revisión de conceptos</h3><p>Elige Gasto para excluir una línea del cómputo formativo. Indica horas totales por línea. Si el precio de un curso incluye gastos, introduce el total de la línea y la parte correspondiente a gastos. Los cambios afectan solo al informe. Comprueba los campos estimados y las bases antes de guardar.</p>
+ `<div class="card"><h3>Revisión de conceptos</h3><p>Elige Gasto para excluir una línea del cómputo formativo. Indica horas totales por línea. Si no hay un importe de desplazamiento separado, se imputa el precio completo al curso. Deja el gasto incluido en cero salvo que esté documentado. Los cambios afectan solo al informe. Comprueba los campos estimados y las bases antes de guardar.</p>
  ${g.id.startsWith('nombre-')?`<label><input id="checked" type="checkbox" ${p.checked?'checked':''}> He comprobado que todas las facturas son del mismo cliente sin NIF</label>`:''}
  ${g.invoices.map((x,i)=>`<details class="row" ${x.errors.length?'open':''}><summary>${esc(x.f.NoFactura)} · ${esc(fmtDate(x.f.Fecha))} · Base ${money(x.base)} · Neto ${money(x.net)} · ${x.items.length} conceptos ${x.errors.length?' · REVISAR':''}</summary>
  ${x.items.map((r,j)=>`<div class="row" data-line="${i}:${j}"><p>${esc(r.desc)}</p><small>${esc(r.source)} · Horas de la factura original ${esc(x.f.Horas??'—')}</small>
@@ -275,16 +315,16 @@ async function resources(card){
   imageData=new Uint8Array(await res.arrayBuffer());
  }
 }
-function verify(g){
- if(g.errors.length)throw Error(g.name+' · '+g.errors[0]);
- if(!issuerReady())throw Error('Conecta Google y verifica el emisor antes de exportar.');
+function verify(g,internal=false){
+ if(!internal&&g.errors.length)throw Error(g.name+' · '+g.errors[0]);
+ if(!internal&&!issuerReady())throw Error('Conecta Google y verifica el emisor antes de exportar.');
  if(template(g).mode==='Formativo'&&['header','title','subtitle','intro','training','note','footer','body','subject','signature'].some(k=>template(g)[k].includes('{importe}')))throw Error('Retira {importe} de la plantilla formativa antes de continuar.');
  if(source!==GS.SHEET_ID)throw Error('Vuelve a abrir el cierre con la hoja seleccionada.');
  if(!g.fs.every((f,i)=>DB.facturas.includes(f)&&id(f)===g.id&&g.invoices[i].identity===JSON.stringify(f)))throw Error('Los datos se han actualizado. Vuelve a abrir Cierre.');
 }
 function filename(g){return 'Resumen_'+year+'_'+norm(g.name).replace(/[^a-z0-9]+/g,'_').slice(0,48)+'_'+(groups.indexOf(g)+1)}
-async function report(g){
- verify(g);const t=fill(g);await resources(t.festive);
+async function report(g,internal=false){
+ verify(g,internal);const t=fill(g);await resources(t.festive);
  const {jsPDF,autoTable}=window.FjaPDF,doc=new jsPDF({unit:'mm',format:'a4',compress:true});
  let y=17;
  const tint=/^#[0-9a-f]{6}$/i.test(t.color)?t.color:'#106758';
@@ -301,6 +341,8 @@ async function report(g){
   autoTable(doc,{startY:y,margin:{left:16,right:16,top:15,bottom:22},head:[head],body,theme:'striped',styles:{fontSize:8,cellPadding:2.2,textColor:'#1f3747'},headStyles:{fillColor:tint,textColor:'#ffffff'},columnStyles:cols,rowPageBreak:'avoid'});
   y=doc.lastAutoTable.finalY+8;
  }
+ const draft=internal&&(g.errors.length||!EMISOR);
+ if(draft)text('BORRADOR INTERNO · '+(g.errors.length?g.errors.length+(g.errors.length===1?' incidencia por revisar':' incidencias por revisar'):'Emisor sin verificar'),11,true,'#994000');
  text(t.header,11,true,tint);text(t.title,21,true);text(t.subtitle,14,true,tint);
  text('Hasta el '+fmtDate(cut)+'   /   '+g.invoices.length+(g.invoices.length===1?' factura':' facturas')+'   /   Generado el '+fmtDate(today()),9);text(t.intro);
  const items=g.invoices.flatMap(x=>x.items);
@@ -315,15 +357,16 @@ async function report(g){
  }
  if(t.mode!=='Formativo'){
   text(t.billing,14,true,tint);
-  table(['Factura / emisión','Concepto','Horas','Base €'],g.invoices.flatMap(x=>x.items.flatMap(r=>[[String(x.f.NoFactura)+'\n'+fmtDate(x.f.Fecha),r.desc+(r.kind==='Gasto'?' · Otros conceptos':''),r.kind==='Gasto'?'—':r.h+(r.source==='Estimado'?' est.':''),money(r.amount)],...(r.extra?[[x.f.NoFactura,'Gastos incluidos en el concepto anterior','—',money(r.extra)]]:[])])),{0:{cellWidth:32},2:{cellWidth:20},3:{halign:'right',cellWidth:28}});
-  text('Formación '+money(g.training)+'   ·   Otros conceptos '+money(g.fees),11,true);
+  table(['Factura / emisión','Concepto','Horas','Base €'],g.invoices.flatMap(x=>x.items.flatMap(r=>[[String(x.f.NoFactura)+'\n'+fmtDate(x.f.Fecha),r.desc+(r.kind==='Gasto'?' · Otros conceptos':''),r.kind==='Gasto'?'—':r.h+(r.source==='Estimado'?' est.':''),Number.isFinite(r.amount)?money(r.amount):'Revisar'],...(r.extra?[[x.f.NoFactura,'Desplazamiento u otros gastos incluidos en la línea anterior','—',money(r.extra)]]:[])])),{0:{cellWidth:32},2:{cellWidth:20},3:{halign:'right',cellWidth:28}});
+  if(g.fees)text('Formación '+money(g.training)+'   ·   Otros conceptos '+money(g.fees),11,true);
+  else text('Base imponible '+money(g.base),11,true);
   table(['Factura','Base','IVA','Retención','Neto','Estado'],g.invoices.map(x=>[x.f.NoFactura,money(x.base),money(x.vat),money(x.ret),money(x.net),x.paid?'Cobrada':x.f.Vencimiento&&x.f.Vencimiento<today()?'Vencida':'Pendiente']).concat([['TOTAL',money(g.base),money(g.vat),money(g.ret),money(g.net),'']]));
   text('Cobrado '+money(g.paid)+'   ·   Pendiente '+money(g.due)+'   ·   Del pendiente, vencido '+money(g.late),10,true);
  }
  text(t.note);
  if(t.festive){if(y>235)next();const width=Math.min(150,(273-y)*2);doc.addImage(imageData,'JPEG',16,y,width,width/2)}
  const n=doc.getNumberOfPages();
- for(let i=1;i<=n;i++){doc.setPage(i);doc.setFontSize(8).setTextColor('#526677');doc.text(doc.splitTextToSize(t.footer,149)[0]||'',16,286);doc.text(i+' / '+n,194,286,{align:'right'})}
+ for(let i=1;i<=n;i++){doc.setPage(i);if(draft)doc.setFontSize(8).setTextColor('#994000').text('BORRADOR INTERNO',194,10,{align:'right'});doc.setFontSize(8).setTextColor('#526677');doc.text(doc.splitTextToSize(t.footer,149)[0]||'',16,286);doc.text(i+' / '+n,194,286,{align:'right'})}
  return new Uint8Array(doc.output('arraybuffer'));
 }
 function download(data,name,type){const url=URL.createObjectURL(new Blob([data],{type})),a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),120000)}
@@ -332,16 +375,18 @@ const base64=data=>{
 };
 const encode=s=>new TextEncoder().encode(s);
 const wrapped=data=>base64(data).match(/.{1,76}/g)?.join('\r\n')||'';
-function mime(g,to,pdf,eml=false){
+function mime(g,to,pdf,eml=false,test=false){
  if(!possibleEmail(to))throw Error('Revisa el correo de '+g.name);
  const t=fill(g),b='fja_'+crypto.randomUUID(),r=b+'_body';
  const html='<div style="font:16px/1.6 Arial;color:#193449">'+esc(t.body).replace(/\n/g,'<br>')+(t.festive?'<br><img width="520" style="max-width:100%" src="cid:tarjeta" alt="Felices fiestas">':'')+'</div>';
- const subject=Array.from(t.subject.replace(/[\r\n]/g,' '));let lines=[];
+ const subject=Array.from((test?'[PRUEBA] ':'')+t.subject.replace(/[\r\n]/g,' '));let lines=[];
  while(subject.length)lines.push('=?UTF-8?B?'+base64(encode(subject.splice(0,15).join('')))+'?=');
  return ['To: '+to,'Subject: '+lines.join('\r\n '),'MIME-Version: 1.0',...(eml?['X-Unsent: 1']:[]),'Content-Type: multipart/mixed; boundary="'+b+'"','','--'+b,'Content-Type: multipart/related; boundary="'+r+'"','','--'+r,'Content-Type: text/html; charset=UTF-8','Content-Transfer-Encoding: base64','',wrapped(encode(html)),...(t.festive?['--'+r,'Content-Type: image/jpeg','Content-ID: <tarjeta>','Content-Transfer-Encoding: base64','Content-Disposition: inline','',wrapped(imageData)]:[]),'--'+r+'--','--'+b,'Content-Type: application/pdf','Content-Disposition: attachment; filename="'+filename(g)+'.pdf"','Content-Transfer-Encoding: base64','',wrapped(pdf),'--'+b+'--',''].join('\r\n');
 }
 let gmail=null;
-function authorize(){
+function authorize(resumeTest=false){
+ loadGoogle();
+ const target=resumeTest&&jobList.length===1?jobList[0]:null;
  if(!window.google?.accounts?.oauth2)throw Error('Google no está cargado. Reintenta o descarga los correos .eml.');
  const expected=EMISOR?.contacto?.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0];
  if(!expected)throw Error('Revisa el correo del emisor en Configuración.');
@@ -354,6 +399,7 @@ function authorize(){
    if(!user.email_verified||norm(user.email)!==norm(expected))throw Error('La cuenta no coincide con la del emisor.');
    gmail={email:user.email,token:r.access_token,expires:Date.now()+1000*(r.expires_in-60)};
    notice('Gmail conectado · '+user.email+'. Aún no se ha enviado nada.');
+   if(target&&panel.open&&jobList[0]===target&&jobList.length===1&&['detail','jobs'].includes(tab)&&!dirty)await run(()=>gmailJob('test'));
   }catch(e){gmail=null;notice(e.message)}
  }});
  client.requestAccessToken();
@@ -361,9 +407,7 @@ function authorize(){
 function prepare(list){
  if(!list.length)throw Error('Selecciona al menos un cliente.');
  tab='jobs';jobList=list;
- if(!window.google?.accounts&&!document.getElementById('fja-gis')){
-  const s=document.createElement('script');s.id='fja-gis';s.src='https://accounts.google.com/gsi/client';s.onerror=()=>s.remove();document.head.append(s);
- }
+ loadGoogle();
  main.innerHTML=bar()+`<div class="card"><h2>Preparar correos · ${list.length}</h2><p>Un mensaje y un PDF por destinatario. Revisa cada dirección y la vista previa. Se excluyen los informes con incidencias, borradores previos y envíos registrados.</p>
  ${list.map((g,i)=>{const t=fill(g);return `<details class="row" ${list.length===1?'open':''}><summary>${esc(g.name)} → ${esc(g.email||'Sin dirección')} · ${esc(t.mode)} · ${ready(g)?'Listo':esc(g.errors[0]||(!possibleEmail(g.email)?'Correo pendiente':g.state))}</summary><p><b>${esc(t.subject)}</b></p><pre>${esc(t.body)}</pre>${btn('proof-'+i,'Ver PDF')} ${btn('open-'+groups.indexOf(g),'Editar cliente')}</details>`}).join('')}
  <p class="warn">${list.filter(ready).length} listos · ${list.filter(g=>!ready(g)).length} excluidos. Elige un solo cliente para la prueba. Autorizar Gmail permite gestionar borradores y enviar mensajes con tu cuenta. Solo se solicita al usar este botón. Si Gmail no está disponible, utiliza los archivos .eml con sus adjuntos.</p>
@@ -375,20 +419,20 @@ async function record(g,state,notes,extra=''){
  g.state=state;
 }
 async function gmailJob(action){
- if(!gmail||gmail.expires<Date.now())throw Error('Pulsa Autorizar Gmail y verifica la cuenta.');
+ if(!gmail||gmail.expires<Date.now()){if(action==='test'){authorize(true);return}throw Error('Pulsa Autorizar Gmail y verifica la cuenta.')}
  if(!issuerReady()||!norm(EMISOR.contacto).includes(norm(gmail.email)))throw Error('Comprueba la conexión del emisor antes de usar Gmail.');
  const test=action==='test',draft=action==='draft';
  if(test&&jobList.length!==1)throw Error('Abre un solo cliente para la prueba.');
  const list=test?jobList:jobList.filter(ready);
  if(!list.length)throw Error('No hay destinatarios listos.');
- list.forEach(verify);
- if(!cloud||source!==GS.SHEET_ID)throw Error('Conecta Sheets antes de continuar.');
+ list.forEach(g=>verify(g,test));
+ if(!test&&(!cloud||source!==GS.SHEET_ID))throw Error('Conecta Sheets antes de continuar.');
  if(!test&&new Set(list.map(g=>norm(g.email))).size!==list.length)throw Error('Hay direcciones repetidas. Revisa y prepara esos clientes por separado.');
  const msg=test?'Enviar una prueba a '+gmail.email:draft?'Crear '+list.length+' borradores en Gmail':'ENVIAR AHORA '+list.length+' correos independientes desde '+gmail.email;
  if(!confirm(msg+' con el PDF correspondiente.\n'+list.map(g=>g.name+' → '+(test?gmail.email:g.email)).join('\n')))return;
  for(const g of list){
-  const pdf=await report(g),to=test?gmail.email:g.email;
-  const raw=base64(encode(mime(g,to,pdf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  const pdf=await report(g,test),to=test?gmail.email:g.email;
+  const raw=base64(encode(mime(g,to,pdf,false,test))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
   if(!test)await record(g,'Comprobar Gmail',null,draft?'Borrador en curso':'Envío en curso');
   const res=await fetch('https://gmail.googleapis.com/gmail/v1/users/me/'+(draft?'drafts':'messages/send'),{method:'POST',headers:{Authorization:'Bearer '+gmail.token,'Content-Type':'application/json'},body:JSON.stringify(draft?{message:{raw}}:{raw})});
   if(!res.ok){
@@ -397,6 +441,7 @@ async function gmailJob(action){
   }
   const response=await res.json();
   if(!test)await record(g,draft?'Borrador':'Enviado',null,response.id||'');
+  if(test){notice('Prueba enviada solo a '+to+'. El estado del cliente no cambia.');return}
   const result=document.createElement('p');result.textContent=(test?'Prueba enviada':g.state)+' · '+to;$('#results').append(result);
   if(list.length>1)await new Promise(r=>setTimeout(r,2400));
  }
@@ -416,9 +461,17 @@ async function archive(list,email){
  notice(Object.keys(files).length+' archivos · '+skipped+' excluidos.');
 }
 async function preview(g){
- verify(g);
- const w=window.open('','_blank');if(!w)throw Error('Permite ventanas emergentes o descarga el PDF.');
- try{const url=URL.createObjectURL(new Blob([await report(g)],{type:'application/pdf'}));w.opener=null;w.location.replace(url);setTimeout(()=>URL.revokeObjectURL(url),180000)}catch(e){w.close();throw e}
+ const data=await report(g,true);
+ const url=URL.createObjectURL(new Blob([data],{type:'application/pdf'}));
+ const viewer=document.createElement('dialog');
+ viewer.style.cssText='width:96vw;height:94vh;max-width:1060px;margin:auto;border:0;border-radius:12px;padding:12px;background:#eef5f6;color:#123;';
+ const name=(g.errors.length||!EMISOR?'BORRADOR_':'')+filename(g)+'.pdf';
+ viewer.innerHTML=`<div class="bar"><button>Cerrar PDF</button><a href="${url}" download="${esc(name)}">Descargar PDF</a><a href="${url}" target="_blank" rel="noopener">Abrir en otra pestaña</a></div><iframe title="Informe anual" style="border:0;width:100%;height:calc(100% - 85px)" src="${url}"></iframe>`;
+ panel.append(viewer);
+ viewer.querySelector('button').onclick=()=>viewer.close();
+ viewer.oncancel=e=>e.stopPropagation();
+ viewer.onclose=()=>{viewer.remove();setTimeout(()=>URL.revokeObjectURL(url),120000)};
+ viewer.showModal();
 }
 function security(){
  tab='security';
@@ -489,7 +542,8 @@ async function act(a){
  if(all('[data-line].changed').length)throw Error('Guarda primero las correcciones de conceptos.');await record(g,$('#state').value,$('#notes').value);detail()}
  if(a==='preview')await preview(g);
  if(a.startsWith('proof-'))await preview(jobList[+a.split('-')[1]]);
- if(a==='pdf')download(await report(g),filename(g)+'.pdf','application/pdf');
+ if(a==='self'){jobList=[g];await gmailJob('test')}
+ if(a==='pdf')download(await report(g,true),(g.errors.length||!EMISOR?'BORRADOR_':'')+filename(g)+'.pdf','application/pdf');
  if(a==='eml')download(mime(g,g.email,await report(g),true),filename(g)+'.eml','message/rfc822');
  if(a==='mailto'){verify(g);if(!possibleEmail(g.email))throw Error('Revisa el correo.');const t=fill(g);location.href='mailto:'+encodeURIComponent(g.email)+'?subject='+encodeURIComponent(t.subject)+'&body='+encodeURIComponent(t.body)}
  if(a==='batch'||a==='single')prepare(a==='batch'?selected():[g]);
