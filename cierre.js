@@ -54,55 +54,152 @@ function parseRules(t){
    return {name,h:num(h),words:letters(words)};
  });
 }
-// Only split a bundled price if the description supplies an explicit
-// travel total or an unambiguous distance and unit price.
-function travelAmount(s,amount){
- if(!(amount>0))return 0;
- const total=s.match(/\b(?:total (?:de )?)?(?:kilometraje|desplazamiento|gastos de viaje|km)\s*[:=]\s*(\d+(?:[.,]\d{1,2})?)\s*(?:€|eur)/);
- const rate=[...s.matchAll(/\b(\d+(?:[.,]\d+)?)\s*km\s*[x×*]\s*(?:(\d+)\s*[x×*]\s*)?(0[.,]\d+)\s*€\s*\/\s*km\b/g)];
- if(/peaje|peaxe|dieta|parking|ida y vuelta|aparcamiento/.test(s)||(!total&&rate.length!==1))return 0;
- const value=total?cents(total[1]):Math.round(num(rate[0][1])*num(rate[0][2]||1)*num(rate[0][3])*100);
- return value>0&&value<amount?value:0;
+const certs=['Transporte sanitario','Múltiples víctimas'];
+const modes=['Sin confirmar','Presencial','Teleformación'];
+const isCert=r=>certs.includes(r.kind);
+const formatHours=h=>h.toLocaleString('es-ES',{maximumFractionDigits:2});
+const labelFor=k=>({PPAA:'Primeros auxilios',DESA:'SVB y DESA',Espalda:'Cuidado de espalda'})[k]||k;
+const unique=a=>[...new Set(a)];
+function certificate(s){
+ const kind=/sant\s*0108|multiples vi[c]?timas|vi[c]?timas multiples/.test(s)?certs[1]:
+   /sant\s*0208|transporte sanitario/.test(s)?certs[0]:'';
+ const course=s.match(/(?:n(?:umero|um|[º°o])?\.?\s*(?:de\s*)?curso|accion formativa|\baf)\s*[:.#-]?\s*([0-9][0-9./-]*\d)/)?.[1]||
+   s.match(/\b(20\d{2}\/\d{5,7})\b(?!-)/)?.[1];
+ const file=s.match(/(?:expediente|expte|exp)\.?\s*(?:n[º°o])?\s*[:.-]?\s*((?:[a-z]+\d[\w-]*|\d+)[\d./-]*)/)?.[1];
+ const ref=(course||file||'').toUpperCase();
+ const named=s.match(/modalidad[e]?\s*[:.-]?\s*(a distancia|teleformacion|online|presencial)/)?.[1];
+ const mode=named?(named==='presencial'?modes[1]:modes[2]):
+   /teleformacion|a distancia|online|en linea/.test(s)?modes[2]:/presencia[lí]/.test(s)?modes[1]:modes[0];
+ return {kind,ref,mode};
+}
+function pupils(s){
+ const n=s.match(/\b(\d{1,3})\s*(?:alumn[oa]s?|alumnado|participantes?|asistentes?|persoas|personas|discentes)\b/)?.[1]||
+   s.match(/\b(?:alumn[oa]s|alumnado|participantes|asistentes)\s*[:=]\s*(\d{1,3})\b/)?.[1];
+ return n==null?null:Number(n);
 }
 function analyze(f,t,fixes){
  const rules=parseRules(t),lines=splitConcepts(f.Concepto);
  if(!lines.length)lines.push('Sin concepto');
+ const originalCount=lines.length;
+ while(fixes?.[lines.length]?.added)lines.push('Reparto manual');
  const base=cents(f.BaseImponible),net=cents(f.Total),vat=cents(f.IVA||0),ret=Math.abs(cents(f.RetencionEUR||0))*(base<0?-1:1);
  const errors=[];
+ let previous=null;
  const items=lines.map((l,i)=>{
    const [d,q,p,b]=l.split('|'),desc=d.trim(),s=norm(d);
    const matches=rules.filter(r=>tokens(s,r.words).length);
    const specific=matches.filter(r=>r.name!=='Otra formación');
    const match=specific.length?specific:matches;
    const cost=tokens(s,letters(t.expenses));
-   const expense=cost.some(w=>s.startsWith(w))||(!match.length&&cost.length&&!/\b(impart|taller|sesion|charla|xornada|formativ|curso)/.test(s));
-   const explicit=[...s.matchAll(/\b(\d{1,3}(?:[.,]\d+)?)\s*(?:h|hrs?|horas?)\b(?:\s*(\d{1,2})\s*min)?/g)].map(m=>num(m[1])+(Number(m[2]||0)/60));
-   const count=Number(s.match(/\b(\d+)\s*(?:sesiones|sesions|cursos|talleres|grupos)\b/)?.[1]||1);
-   const value=cents(b??p);
-   const amount=Number.isFinite(value)?value:lines.length===1?base:NaN;
-   const kind=expense?'Gasto':match[0]?.name||'Revisar';
+   const expense=cost.some(w=>s.startsWith(w))||(!matches.length&&cost.length&&!/\b(impart|taller|sesion|charla|xornada|formativ|curso)/.test(s));
+   const meta=certificate(s);
+   const continuation=previous&&!meta.kind&&!meta.ref&&!specific.length&&/\b(?:uf\d|mf\d|mp\d|horas?|titor|tutor|practica)/.test(s);
+   const cert=continuation?previous:meta;
+   const probable=cert.kind||cert.ref&&!specific.length;
+   const kind=expense?'Gasto':cert.kind||(probable?'Revisar':match[0]?.name||'Revisar');
+   if(!expense)previous=probable?cert:null;
+   const explicit=unique([...s.matchAll(/\b(\d{1,3}(?:[.,]\d+)?)\s*(?:h|hrs?|horas?)\b(?:\s*(\d{1,2})\s*min)?/g)].map(m=>num(m[1])+(Number(m[2]||0)/60)));
+   const stated=num(s.match(/horas?\s*(?:impartidas|totales|lectivas|de formacion)\s*[:=]?\s*(\d+(?:[.,]\d+)?)/)?.[1]);
+   const count=Number(s.match(/\b(\d+)\s*(?:sesiones|sesions|cursos|talleres|grupos)\b/)?.[1]||(/(?:dos|duas)\s+(?:sesiones|sesions|cursos|grupos)/.test(s)?2:1));
+   const value=cents(b??p),amount=Number.isFinite(value)?value:lines.length===1?base:NaN;
    const fixed=fixes?.[i];
    const rawHours=lines.length===1?num(f.Horas):NaN;
-   const known=rawHours>0&&rawHours!==1;
-   const automatic=explicit[0]||(known?rawHours:0);
-   const h=automatic||count*(match[0]?.h||0);
-   const doubtful=kind==='Revisar'||(!expense&&(match.length>1||explicit.length>1||
-     (known&&explicit[0]&&rawHours!==explicit[0])||(!automatic&&num(q)>1&&num(q)!==h)||/tutoriza|expediente|facturaci[oó]n parcial/.test(s)));
-   const included=!expense&&lines.length===1&&!fixed?travelAmount(s,amount):0;
-   const row={desc,kind,amount,extra:included,count:expense?0:count,h:expense?0:h,source:expense?'Económico':automatic?'Registrado':'Estimado',review:doubtful,...fixed};
-   if(row.kind==='Gasto'){row.extra=0;row.h=row.count=0;row.source='Económico'}
-   if(row.kind!=='Gasto'&&row.extra){row.amount-=row.extra;}
+   const perSession=/cada (?:curso|sesion|grupo)|por (?:curso|sesion|grupo)|(?:sesiones|sesions|cursos) de \d/.test(s);
+   const explicitH=stated||((explicit[0]||0)*(perSession?count:1));
+   const recorded=explicitH||(probable?(rawHours>1?rawHours:num(q)>1?num(q):0):0);
+   const h=recorded||count*(match[0]?.h||0)||(rawHours>1?rawHours:0);
+   const doubtful=kind==='Revisar'||(!expense&&(explicit.length>1||(!probable&&specific.length>1)||
+     (rawHours>1&&explicitH&&rawHours!==explicitH)||/^20\d{9}$/.test(cert.ref)));
+   const row={desc,kind,amount,extra:0,added:i>=originalCount,count:expense?0:count,h:expense?0:h,source:expense?'Económico':recorded?'Registrado':'Estimado',review:doubtful,
+    ref:probable?cert.ref:'',mode:probable?cert.mode:modes[0],students:pupils(s),assign:'',...fixed};
+   if(row.kind==='Gasto'){row.h=row.count=0;row.source='Económico'}
+   if(isCert(row)){row.count=1;if(!row.ref)errors.push('Falta el número de curso o expediente')}
    if(!Number.isSafeInteger(row.amount))errors.push('Importe por desglosar');
    if(row.kind==='Revisar'||row.review||row.kind!=='Gasto'&&(!(row.h>0)||!Number.isInteger(row.count)||row.count<1))errors.push('Revisar concepto y horas');
    return row;
  });
- const diff=base-sum(items,'amount')-sum(items,'extra');
+ const diff=base-sum(items,'amount');
  if(![base,net,vat,ret].every(Number.isSafeInteger))errors.push('Dato económico incompleto');
- if(diff)errors.push('Diferencia en base '+money(diff));
+ if(diff)errors.push('Diferencia en bruto '+money(diff));
  if(base+vat-ret!==net)errors.push('Revisar neto, IVA o retención');
  if(!f.NoFactura||!f.Fecha)errors.push('Falta fecha o número');
  if(!['emitida','cobrada'].includes(norm(f.Estado||'Emitida')))errors.push('Estado sin confirmar');
- return {f,identity:JSON.stringify(f),base,net,vat,ret,items,errors:[...new Set(errors)],paid:norm(f.Estado)==='cobrada'};
+ return {f,identity:JSON.stringify(f),base,net,vat,ret,items,errors:unique(errors),paid:norm(f.Estado)==='cobrada'};
+}
+function aggregate(g,t){
+ const map=new Map();
+ for(const x of g.invoices){
+  const targets=new Map();
+  x.items.forEach((r,j)=>{
+   if(r.kind==='Gasto')return;
+   const cert=isCert(r),ref=cert?r.ref:'';
+   const k=JSON.stringify([r.kind,cert?(norm(ref).replace(/\s/g,'')||'pendiente-'+x.f.NoFactura+'-'+j):'']);
+   if(!map.has(k))map.set(k,{kind:r.kind,ref,cert,lines:[],gross:0,docs:new Set()});
+   const group=map.get(k);
+   targets.set(j,group);group.lines.push(r);group.gross+=r.amount||0;group.docs.add(x.f.NoFactura);
+  });
+  const distinct=unique([...targets.values()]);
+  x.brief=distinct.map(z=>z.cert?[z.kind,z.ref].filter(Boolean).join(' · '):labelFor(z.kind)).join(' / ');
+  if(distinct.length===1&&!distinct[0].cert&&!x.items.some(r=>r.added)){
+   const desc=x.items.find(r=>r.kind!=='Gasto').desc.replace(/\s+/g,' ').replace(/\s*(?:[-–(,]\s*)?(?:\d+\s*km\b|kilometraje|desplazamiento|peajes).*/i,'').trim();
+   if(desc)x.brief=desc.length>98?desc.slice(0,95)+'...':desc;
+  }
+  if(!x.brief)x.brief=x.items[0].desc.slice(0,98);
+  if(distinct.length===1&&distinct[0].cert){
+   const modules=unique(norm(x.f.Concepto).match(/\b(?:uf|mf|mp)\d{4}\b/g)||[]);
+   const detail=modules.length?modules.join(', ').toUpperCase():/practicas/.test(norm(x.f.Concepto))?'Prácticas':'';
+   if(detail)x.brief+=' · '+detail;
+  }
+  for(const r of x.items.filter(r=>r.kind==='Gasto')){
+   const dest=distinct.length===1?distinct[0]:r.assign!==''?targets.get(Number(r.assign)):null;
+   if(dest)dest.gross+=r.amount||0;
+   else if(distinct.length)x.errors.push('Indica a qué curso corresponde el gasto');
+   else{
+    if(!map.has('otros'))map.set('otros',{kind:'Otros servicios',lines:[],gross:0,docs:new Set()});
+    const group=map.get('otros');group.gross+=r.amount||0;group.docs.add(x.f.NoFactura);
+   }
+  }
+ }
+ g.summary=[...map.values()];
+ for(const z of g.summary){
+  z.hours=+sum(z.lines,'h').toFixed(2);
+  z.count=z.cert?1:sum(z.lines,'count');
+  z.mode='';
+  if(z.cert){
+   const amounts=unique(z.lines.map(i=>i.students).filter(v=>v!=null));
+   const modalities=unique(z.lines.map(i=>i.mode).filter(v=>v&&v!==modes[0]));
+   z.mode=modalities.length===1?modalities[0]:modes[0];
+   z.students=amounts[0]??12;z.estimated=!amounts.length;
+   if(modalities.length!==1||amounts.length>1)g.errors.push(z.kind+' '+z.ref+' · Revisa '+(modalities.length!==1?'la modalidad':'el alumnado'));
+  }else{
+   z.students=z.lines.reduce((a,r)=>a+(r.students??r.count*t.avg),0);
+   z.estimated=z.lines.some(r=>r.students==null);
+  }
+  if(z.lines.some(r=>r.review||r.kind==='Revisar'))z.estimated=true;
+ }
+ g.count=sum(g.summary,'count');g.est=sum(g.summary,'students');g.h=+sum(g.summary,'hours').toFixed(2);
+ g.training=sum(g.summary.filter(x=>x.lines.length),'gross');g.fees=g.base-g.training;
+ g.gross=sum(g.summary,'gross');
+ if(g.gross!==g.base)g.errors.push('Diferencia de asignación '+money(g.base-g.gross));
+}
+function invoicesTable(g){
+ return [['Nº factura','Emisión','Concepto','Bruto','Neto'],[
+  ...g.invoices.map(x=>[String(x.f.NoFactura),fmtDate(x.f.Fecha),x.brief,money(x.base),money(x.net)]),
+  ['TOTAL','','',money(g.base),money(g.net)]]];
+}
+function activityTable(g,economic=true){
+ const certified=g.summary.some(x=>x.cert);
+ const header=['Formación',...(certified?['Curso / exp.','Modalidad']:[]),'Cursos','Horas','Alumnos',...(economic?['Bruto']:[])];
+ const rows=g.summary.map(z=>[labelFor(z.kind),...(certified?[z.ref||'—',z.mode||'—']:[]),z.count||'—',z.hours?formatHours(z.hours):'—',z.lines.length?z.students+(z.estimated?' *':''):'—',...(economic?[money(z.gross)]:[])]);
+ rows.push(['TOTAL',...(certified?['','']:[]),g.count,formatHours(g.h),g.est,...(economic?[money(g.gross)]:[])]);
+ return [header,rows];
+}
+function tableMarkup([head,rows]){
+ return '<div class="scroll"><table><thead><tr>'+head.map(v=>'<th>'+esc(v)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+}
+function studentNote(g,t){
+ const cert=g.summary.some(z=>z.cert&&z.estimated),other=g.summary.some(z=>!z.cert&&z.estimated);
+ return cert||other?'* Alumnos estimados cuando falta el dato. '+[other?t.avg+' por curso':'',cert?'12 por certificado':''].filter(Boolean).join(' y ')+'. El total cuenta participaciones.':'El total de alumnos cuenta participaciones.';
 }
 const panel=document.createElement('dialog');
 panel.id='annual';document.body.append(panel);
@@ -125,7 +222,7 @@ panel.innerHTML=`<style>
 #annual h2{font-size:19px}#annual h3{margin:8px 0}
 #annual table{border-collapse:collapse;width:100%;font-size:13px}
 #annual :is(td,th){border-bottom:1px solid #dee7ea;padding:9px 6px;text-align:left;white-space:normal;color:inherit;vertical-align:middle}
-#annual th{background:#eef5f6;white-space:nowrap}#annual .scroll{overflow:auto}
+#annual tbody tr:last-child td{font-weight:650}#annual th{background:#eef5f6;white-space:nowrap}#annual .scroll{overflow:auto}
 #annual .warn{color:#914008;background:#fff2da;border-radius:7px;padding:8px}
 #annual small{font-size:12px;color:#496171}#annual .row{padding:10px 0;border-bottom:1px solid #d4e3e5}
 #annual textarea{width:100%;min-height:84px;resize:vertical}
@@ -193,9 +290,7 @@ function collect(y){
    g.invoices=g.fs.sort((a,b)=>String(a.Fecha).localeCompare(String(b.Fecha))).map(f=>analyze(f,t,p.fixes?.[stamp(f)]));
    const items=g.invoices.flatMap(x=>x.items);
    for(const a of ['base','net','ret','vat'])g[a]=sum(g.invoices,a);
-   g.training=sum(items.filter(x=>x.kind!=='Gasto'),'amount');
-   g.fees=sum(items.filter(x=>x.kind==='Gasto'),'amount')+sum(items,'extra');
-   g.h=+sum(items,'h').toFixed(2);g.count=sum(items,'count');g.est=Math.round(g.count*t.avg);
+   aggregate(g,t);
    g.paid=sum(g.invoices.filter(x=>x.paid),'net');g.due=g.net-g.paid;
    g.late=sum(g.invoices.filter(x=>!x.paid&&x.f.Vencimiento&&x.f.Vencimiento<today()),'net');
    g.errors.push(...g.invoices.flatMap(x=>x.errors.map(e=>x.f.NoFactura+' · '+e)));
@@ -212,7 +307,7 @@ const types=['Todos','Para revisar','Sin correo válido','Con deuda','Listos',..
 function dashboard(){
  tab='list';current=null;refresh();
  main.innerHTML=bar()+`<div class="bar"><label>Facturas emitidas hasta <input type="date" id="cut" min="${year}-01-01" max="${year}-12-31" value="${cut}"></label><small>Canceladas excluidas. Estado de cobro actual.</small></div>`+
- metrics([['Clientes',groups.length],['Cursos · provisional',sum(groups,'count')],['Horas · provisional',+sum(groups,'h').toFixed(2)],['Participaciones est.',sum(groups,'est')],['Base facturada',money(sum(groups,'base'))],['Neto cobrado',money(sum(groups,'paid'))],['Pendiente',money(sum(groups,'due'))],['Del pendiente, vencido',money(sum(groups,'late'))]])+
+ metrics([['Clientes',groups.length],['Cursos · provisional',sum(groups,'count')],['Horas · provisional',+sum(groups,'h').toFixed(2)],['Alumnos incl. est.',sum(groups,'est')],['Base facturada',money(sum(groups,'base'))],['Neto cobrado',money(sum(groups,'paid'))],['Pendiente',money(sum(groups,'due'))],['Del pendiente, vencido',money(sum(groups,'late'))]])+
  `<div class="card"><div class="bar"><input id="query" placeholder="Buscar cliente" value="${esc(query)}"><select id="filter">${options(types,filter||'Todos')}</select>${btn('select','Seleccionar visibles')}${btn('none','Quitar selección')}</div>
  <div id="clients" class="scroll"></div>
  <div class="bar"><b id="total"></b>${btn('batch','Preparar correos',true)}${btn('zip','ZIP de informes')}</div><small>Las selecciones se conservan al filtrar. Los totales formativos incluyen estimaciones hasta que revises los conceptos. Alumnos únicos no disponibles.</small></div>`;
@@ -221,14 +316,13 @@ function dashboard(){
 const ready=g=>!g.errors.length&&possibleEmail(g.email)&&['Pendiente','Discrepancia','Error'].includes(g.state);
 function clients(){
  const visible=groups.filter(g=>norm(g.name).includes(norm(query))&&(!filter||filter==='Todos'||filter===g.state||filter==='Para revisar'&&g.errors.length||filter==='Sin correo válido'&&!possibleEmail(g.email)||filter==='Con deuda'&&g.due>0||filter==='Listos'&&ready(g)));
- $('#clients').innerHTML=`<table><thead><tr><th></th><th>Cliente / modelo</th><th>Cursos</th><th>Horas</th><th>Part. est.</th><th>Base</th><th>Seguimiento</th></tr></thead><tbody>${visible.map(g=>{
+ $('#clients').innerHTML=`<table><thead><tr><th></th><th>Cliente / modelo</th><th>Cursos</th><th>Horas</th><th>Alumnos</th><th>Base</th><th>Seguimiento</th></tr></thead><tbody>${visible.map(g=>{
  const i=groups.indexOf(g);return `<tr><td><input aria-label="Seleccionar ${esc(g.name)}" type="checkbox" data-sel="${i}" ${selection.has(g.id)?'checked':''}></td><td>${btn('open-'+i,esc(g.name))}<br><small>${esc(template(g).mode)} · ${esc(g.email||'Sin correo')}</small></td><td>${g.count}</td><td>${g.h}</td><td>${g.est}</td><td>${money(g.base)}</td><td>${esc(g.state)}${g.errors.length?'<div class="warn">Revisar · '+g.errors.length+'</div>':''}</td></tr>`}).join('')}</tbody></table>`;
  $('#total').textContent=selection.size+' seleccionados';
 }
 function stats(){
  tab='stats';const old=collect(year-1),base=sum(groups,'base'),h=sum(groups,'h'),byType={};
- for(const x of groups.flatMap(g=>g.invoices.flatMap(f=>f.items)))byType[x.kind]=(byType[x.kind]||0)+x.amount;
- byType.Gasto=(byType.Gasto||0)+sum(groups.flatMap(g=>g.invoices.flatMap(f=>f.items)),'extra');
+ for(const x of groups.flatMap(g=>g.summary))byType[x.kind]=(byType[x.kind]||0)+x.gross;
  const bars=o=>Object.entries(o).map(([k,v])=>`<div class="bar"><span style="width:145px">${esc(k)}</span><meter style="width:42%" min="0" max="${Math.max(...Object.values(o),1)}" value="${v}"></meter>${money(v)}</div>`).join('');
  main.innerHTML=bar()+metrics([['Formación',money(sum(groups,'training'))],['Otros conceptos',money(sum(groups,'fees'))],['Base formativa / h',h?money(sum(groups,'training')/h):'—'],['Base año anterior',money(sum(old,'base'))]])+
  `<div class="card">Hasta ${esc(fmtDate(cut))} frente al ejercicio anterior completo. Importes sin impuestos. Las estimaciones y los conceptos sin revisar afectan a los indicadores.<h3>Base por concepto</h3>${bars(byType)}<h3>Base por mes</h3>${bars(Object.fromEntries(MESES_ORDER.map((m,i)=>[m,sum(groups.flatMap(g=>g.invoices).filter(x=>+String(x.f.Fecha).slice(5,7)===i+1),'base')])))}</div>
@@ -271,18 +365,24 @@ function loadGoogle(){
 function detail(){
  loadGoogle();
  tab='detail';const g=current,p=prefs(g),t=fill(g);
- const types=[...new Set([...parseRules(t).map(r=>r.name),'Otra formación','Gasto','Revisar'])];
+ const types=[...new Set([...parseRules(t).map(r=>r.name),...certs,'Otra formación','Gasto','Revisar'])];
  main.innerHTML=bar()+`<div class="card"><h2>${esc(g.name)}</h2><p>${esc(g.email||'Sin correo')} · ${esc(t.mode)} · Hasta ${esc(fmtDate(cut))}</p>
  <div class="bar">${btn('personal','Personalizar textos y contacto')}${btn('preview','Ver PDF')}${btn('pdf','Descargar PDF')}${btn('self','Enviarme prueba')}${btn('single','Preparar correo',true)}</div>
  ${g.errors.length?'<p class="warn">'+'Puedes ver el borrador y enviártelo. El envío al cliente requiere revisar lo siguiente.<br>'+g.errors.map(esc).join('<br>')+'</p>':'<b>Importes conciliados · diferencia 0,00 €</b>'}</div>`+
- metrics([['Cursos',g.count],['Horas',g.h],['Participaciones est.',g.est],['Formación',money(g.training)],['Otros conceptos',money(g.fees)],['Base',money(g.base)],['Neto',money(g.net)],['Pendiente',money(g.due)]])+
- `<div class="card"><h3>Revisión de conceptos</h3><p>Elige Gasto para excluir una línea del cómputo formativo. Indica horas totales por línea. Si no hay un importe de desplazamiento separado, se imputa el precio completo al curso. Deja el gasto incluido en cero salvo que esté documentado. Los cambios afectan solo al informe. Comprueba los campos estimados y las bases antes de guardar.</p>
+ metrics([['Cursos',g.count],['Horas',g.h],['Alumnos incl. est.',g.est],['Bruto',money(g.base)],['Neto',money(g.net)],['Pendiente',money(g.due)]])+
+ `<div class="card"><h3>${esc(t.billing)}</h3>${tableMarkup(invoicesTable(g))}
+ <h3>${esc(t.training)}</h3>${tableMarkup(activityTable(g))}<small>${esc(studentNote(g,t))}</small></div>
+ <div class="card"><h3>Revisión de conceptos</h3><p>El informe muestra una fila por factura. Usa el mismo número para reunir mensualidades de un certificado o números distintos para separarlas. Indica la modalidad del curso, aunque incluya tutorías presenciales. Deja los alumnos en blanco para estimarlos. Los ajustes solo afectan al cierre.</p>
  ${g.id.startsWith('nombre-')?`<label><input id="checked" type="checkbox" ${p.checked?'checked':''}> He comprobado que todas las facturas son del mismo cliente sin NIF</label>`:''}
  ${g.invoices.map((x,i)=>`<details class="row" ${x.errors.length?'open':''}><summary>${esc(x.f.NoFactura)} · ${esc(fmtDate(x.f.Fecha))} · Base ${money(x.base)} · Neto ${money(x.net)} · ${x.items.length} conceptos ${x.errors.length?' · REVISAR':''}</summary>
  ${x.items.map((r,j)=>`<div class="row" data-line="${i}:${j}"><p>${esc(r.desc)}</p><small>${esc(r.source)} · Horas de la factura original ${esc(x.f.Horas??'—')}</small>
  <div class="bar"><select aria-label="Tipo">${options([...new Set([...types,r.kind])],r.kind)}</select>
- ${[['Cursos',r.count],['Horas',r.h],['Base total €',Number.isFinite(r.amount)?(r.amount+(r.extra||0))/100:''],['Gasto incluido €',(r.extra||0)/100]].map(([label,v])=>`<label>${label}<input style="width:92px" type="number" step="any" value="${v}"></label>`).join('')}
- <label><input type="checkbox" ${r.review||r.kind==='Revisar'?'':'checked'}> Revisado</label></div></div>`).join('')}</details>`).join('')}
+ ${[['Cursos',r.count],['Horas',r.h],['Bruto €',Number.isFinite(r.amount)?r.amount/100:''],['Alumnos',r.students??'']].map(([label,v])=>`<label>${label}<input style="width:92px" type="number" step="any" value="${v}"></label>`).join('')}
+ <label class="cert" style="display:${isCert(r)?'flex':'none'}">Curso / expediente<input value="${esc(r.ref)}" style="width:165px" placeholder="Solo certificados"></label>
+ <label class="cert" style="display:${isCert(r)?'flex':'none'}">Modalidad<select>${options(modes,r.mode)}</select></label>
+ <label class="assign" style="display:${r.kind==='Gasto'?'flex':'none'}">Imputar gasto<select><option value="">Automático</option>${x.items.map((v,k)=>k===j||v.kind==='Gasto'?'':`<option value="${k}" ${String(k)===String(r.assign)?'selected':''}>${esc(v.kind+' '+v.ref+' · línea '+(k+1))}</option>`).join('')}</select></label>
+ <label><input type="checkbox" ${r.review||r.kind==='Revisar'?'':'checked'}> Revisado</label></div></div>`).join('')}
+ <div class="bar">${btn('addpart-'+i,'Añadir otro curso al reparto')}${x.items.at(-1)?.added?btn('delpart-'+i,'Quitar último reparto'):''}</div></details>`).join('')}
  <div class="bar">${btn('fix','Guardar revisión',true)}${btn('reset','Recalcular con reglas')}</div></div>
  <div class="card"><h3>Vista previa del correo</h3><b>${esc(t.subject)}</b><pre>${esc(t.body)}</pre>${t.festive?'<img style="max-width:100%;width:450px" src="navidad.jpg" alt="Tarjeta navideña">':''}
  <div class="bar">${btn('eml','Descargar correo con PDF (.eml)')}${btn('mailto','Abrir correo sin adjunto')}</div></div>
@@ -293,10 +393,11 @@ function changes(){
  const fixes={...prefs(current).fixes};
  for(const row of all('[data-line]')){
   const [i,j]=row.dataset.line.split(':').map(Number),x=current.invoices[i],orig=x.items[j];
-  const [kind,c,h,v,extra,ok]=row.querySelectorAll('select,input');
-  const obj={kind:kind.value,count:kind.value==='Gasto'?0:num(c.value),h:kind.value==='Gasto'?0:num(h.value),amount:cents(v.value),extra:kind.value==='Gasto'?0:cents(extra.value||0),review:!ok.checked};
-  if(!Object.keys(obj).some(k=>obj[k]!== (k==='amount'?orig.amount+(orig.extra||0):k==='extra'?orig.extra||0:orig[k])))continue;
-  if(obj.extra<0||obj.extra>Math.abs(obj.amount)||!Number.isSafeInteger(obj.extra))throw Error('Revisa el importe de gastos incluidos.');
+  const [kind,c,h,v,n,ref,mode,assign,ok]=row.querySelectorAll('select,input');
+  const obj={added:orig.added,kind:kind.value,count:kind.value==='Gasto'?0:certs.includes(kind.value)?1:num(c.value),h:kind.value==='Gasto'?0:num(h.value),amount:cents(v.value),students:n.value===''?null:num(n.value),ref:ref.value.trim(),mode:mode.value,assign:assign.value,review:!ok.checked};
+  if(!row.classList.contains('changed')&&!orig.added)continue;
+  if(!Object.keys(obj).some(k=>obj[k]!==orig[k]))continue;
+  if(obj.students!==null&&(!Number.isInteger(obj.students)||obj.students<0))throw Error('Indica un número entero de alumnos o deja el campo vacío.');
   if(!Number.isFinite(obj.amount)||!Number.isFinite(obj.count)||!Number.isFinite(obj.h))throw Error('Completa los importes, cursos y horas de las líneas modificadas.');
   if(obj.kind!=='Gasto'&&obj.count<=0)throw Error('Indica el número de cursos.');
   obj.source=obj.h===orig.h?orig.source:'Manual';
@@ -338,30 +439,30 @@ async function report(g,internal=false){
  }
  function table(head,body,cols={}){
   if(y>250)next();
-  autoTable(doc,{startY:y,margin:{left:16,right:16,top:15,bottom:22},head:[head],body,theme:'striped',styles:{fontSize:8,cellPadding:2.2,textColor:'#1f3747'},headStyles:{fillColor:tint,textColor:'#ffffff'},columnStyles:cols,rowPageBreak:'avoid'});
+  autoTable(doc,{startY:y,margin:{left:16,right:16,top:15,bottom:22},head:[head],body,theme:'striped',styles:{fontSize:8,cellPadding:2.2,textColor:'#1f3747'},headStyles:{fillColor:tint,textColor:'#ffffff'},columnStyles:cols,rowPageBreak:'avoid',didParseCell:({section,row,cell})=>{if(section==='body'&&row.index===body.length-1)Object.assign(cell.styles,{fontStyle:'bold',fillColor:'#dceeea'})}});
   y=doc.lastAutoTable.finalY+8;
  }
  const draft=internal&&(g.errors.length||!EMISOR);
  if(draft)text('BORRADOR INTERNO · '+(g.errors.length?g.errors.length+(g.errors.length===1?' incidencia por revisar':' incidencias por revisar'):'Emisor sin verificar'),11,true,'#994000');
  text(t.header,11,true,tint);text(t.title,21,true);text(t.subtitle,14,true,tint);
  text('Hasta el '+fmtDate(cut)+'   /   '+g.invoices.length+(g.invoices.length===1?' factura':' facturas')+'   /   Generado el '+fmtDate(today()),9);text(t.intro);
- const items=g.invoices.flatMap(x=>x.items);
- if(t.mode!=='Administrativo'){
-  text(t.training,14,true,tint);
-  text(g.count+' cursos    ·    '+g.h+' h    ·    '+g.est+' participaciones estimadas',12,true);
-  table(['Formación','Cursos','Horas','Part. est.'],[...new Set(items.filter(r=>r.kind!=='Gasto').map(r=>r.kind))].map(k=>{
-    const a=items.filter(r=>r.kind===k);return [k,sum(a,'count'),+sum(a,'h').toFixed(2),sum(a,'count')*t.avg];
-  }));
-  text('Estimación de '+t.avg+' participaciones por curso. Puede incluir personas que asistieron a más de una sesión. Horas estimadas por duración habitual: '+(+sum(items.filter(r=>r.source==='Estimado'),'h').toFixed(2))+' h.',9);
-  if(t.mode==='Formativo')table(['Curso o servicio','Horas'],items.filter(r=>r.kind!=='Gasto').map(r=>[r.desc,r.h+(r.source==='Estimado'?' est.':'')]));
- }
  if(t.mode!=='Formativo'){
+  if(y>239)next();
   text(t.billing,14,true,tint);
-  table(['Factura / emisión','Concepto','Horas','Base €'],g.invoices.flatMap(x=>x.items.flatMap(r=>[[String(x.f.NoFactura)+'\n'+fmtDate(x.f.Fecha),r.desc+(r.kind==='Gasto'?' · Otros conceptos':''),r.kind==='Gasto'?'—':r.h+(r.source==='Estimado'?' est.':''),Number.isFinite(r.amount)?money(r.amount):'Revisar'],...(r.extra?[[x.f.NoFactura,'Desplazamiento u otros gastos incluidos en la línea anterior','—',money(r.extra)]]:[])])),{0:{cellWidth:32},2:{cellWidth:20},3:{halign:'right',cellWidth:28}});
-  if(g.fees)text('Formación '+money(g.training)+'   ·   Otros conceptos '+money(g.fees),11,true);
-  else text('Base imponible '+money(g.base),11,true);
-  table(['Factura','Base','IVA','Retención','Neto','Estado'],g.invoices.map(x=>[x.f.NoFactura,money(x.base),money(x.vat),money(x.ret),money(x.net),x.paid?'Cobrada':x.f.Vencimiento&&x.f.Vencimiento<today()?'Vencida':'Pendiente']).concat([['TOTAL',money(g.base),money(g.vat),money(g.ret),money(g.net),'']]));
-  text('Cobrado '+money(g.paid)+'   ·   Pendiente '+money(g.due)+'   ·   Del pendiente, vencido '+money(g.late),10,true);
+  const [head,body]=invoicesTable(g);
+  table(head,body,{0:{cellWidth:26},1:{cellWidth:24},3:{halign:'right',cellWidth:26},4:{halign:'right',cellWidth:26}});
+ }
+ if(t.mode!=='Administrativo'&&g.summary.some(z=>z.lines.length)){
+  if(y>228)next();
+  text(t.training,14,true,tint);
+  const [head,body]=activityTable(g,t.mode!=='Formativo');
+  const cols={};
+  if(head.includes('Modalidad')){cols[1]={cellWidth:29};cols[2]={cellWidth:27}}
+  for(const name of ['Horas','Cursos','Alumnos','Bruto'])if(head.includes(name))cols[head.indexOf(name)]={halign:'right',cellWidth:name==='Bruto'?26:name==='Alumnos'?19:15};
+  table(head,body,cols);
+  text(studentNote(g,t),9);
+  const estimatedHours=+sum(g.invoices.flatMap(x=>x.items.filter(r=>r.source==='Estimado')),'h').toFixed(2);
+  if(estimatedHours)text('Se han estimado '+formatHours(estimatedHours)+' h a partir de la duración habitual de los cursos.',9);
  }
  text(t.note);
  if(t.festive){if(y>235)next();const width=Math.min(150,(273-y)*2);doc.addImage(imageData,'JPEG',16,y,width,width/2)}
@@ -533,6 +634,15 @@ async function act(a){
   const data=a==='inherit'?{contact:template(g).contact||'',email:g.email}:readEditor();
   await save(g?'perfil_'+g.id:'global',data);refresh();g?detail():dashboard();
  }
+ if(a.startsWith('addpart-')||a.startsWith('delpart-')){
+  const index=Number(a.split('-')[1]),x=g.invoices[index],k=stamp(x.f),n=x.items.length;
+  const fixes={...prefs(g).fixes,[k]:{...prefs(g).fixes?.[k]}};
+  if(a.startsWith('addpart-'))fixes[k][n]={added:true,kind:'Revisar',amount:0,h:0,count:1,review:true,source:'Manual'};
+  else if(x.items[n-1].added)delete fixes[k][n-1];
+  await save(key(g),{...prefs(g),fixes});refresh();detail();
+  const box=all('details')[index];box.open=true;box.scrollIntoView({block:'center'});
+  notice('Reparte el bruto original entre los cursos y guarda la revisión. El PDF conservará una sola fila por factura.');
+ }
  if(a==='fix'||a==='reset'){
   if($('#state').value!==g.state)throw Error('Restablece el estado anterior y guarda los conceptos antes de cambiar el seguimiento.');
   if(a==='reset'&&!confirm('¿Quitar los ajustes manuales de este cliente y año?'))return;
@@ -567,6 +677,14 @@ main.oninput=e=>{
 };
 main.onchange=e=>{
  const x=e.target;
+ if(x.matches('[aria-label="Tipo"]')){
+  const row=x.closest('[data-line]');
+  row.querySelectorAll('.cert').forEach(l=>l.style.display=certs.includes(x.value)?'flex':'none');
+  row.querySelector('.assign').style.display=x.value==='Gasto'?'flex':'none';
+  const [c,h]=row.querySelectorAll('input');
+  if(certs.includes(x.value)||!Number(c.value))c.value=1;
+  if(!Number(h.value))h.value=parseRules(template(current)).find(r=>r.name===x.value)?.h||0;
+ }
  if(x.id==='idle'){localStorage.setItem('fja_idle',x.value);resetTimer()}
  if(x.id==='filter'){filter=x.value;clients()}
  if(x.id==='cut'){if(!x.value||!x.validity.valid){x.value=cut;return}cut=x.value;selection.clear();dashboard()}
