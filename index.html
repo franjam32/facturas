@@ -434,7 +434,7 @@ select.form-select option { background: #1a1a1e; }
 <div id="loginScreen">
   <div class="login-logo">⚡</div>
   <div class="login-title">FJA Facturas</div>
-  <div class="login-sub">Gestos Salvadores</div>
+  <div class="login-sub">Gestión personal de facturación</div>
   <div class="login-box">
     <div class="login-field">
       <label class="login-label" for="loginPass">Contraseña</label>
@@ -675,6 +675,7 @@ select.form-select option { background: #1a1a1e; }
   <button class="nav-btn" onclick="showScreen('informes',this)">
     <span class="nav-icon">📈</span>Informes
   </button>
+  <button class="nav-btn" id="navAnnual"><span class="nav-icon">📋</span>Cierre</button>
 </nav>
 
 <!-- DETAIL MODAL -->
@@ -809,10 +810,11 @@ const GS = {
       if (c.sheetId)  this.SHEET_ID  = c.sheetId;
     } catch(e) {}
     try {
-      const t = JSON.parse(localStorage.getItem('fja_gs_token') || '{}');
+      const t = JSON.parse(sessionStorage.getItem('fja_gs_token') || localStorage.getItem('fja_gs_token') || '{}');
       if (t.token && t.expiry && Date.now() < t.expiry - 60000) {
         this.token = t.token;
         this.tokenExpiry = t.expiry;
+        this.saveToken();
       }
     } catch(e) {}
   },
@@ -821,7 +823,8 @@ const GS = {
     localStorage.setItem('fja_gs_config', JSON.stringify({clientId: this.CLIENT_ID, sheetId: this.SHEET_ID}));
   },
   saveToken() {
-    localStorage.setItem('fja_gs_token', JSON.stringify({token: this.token, expiry: this.tokenExpiry}));
+    sessionStorage.setItem('fja_gs_token', JSON.stringify({token: this.token, expiry: this.tokenExpiry}));
+    localStorage.removeItem('fja_gs_token');
   },
 
   // ── OAuth ────────────────────────────────────
@@ -829,13 +832,16 @@ const GS = {
 
   connect() {
     if (!this.CLIENT_ID) { gsShowMsg('⚠️ Introduce el Client ID primero', 'warn'); return; }
+    const state = crypto.randomUUID();
+    sessionStorage.setItem('fja_connect_state',state);
     const params = new URLSearchParams({
+      state,
       client_id: this.CLIENT_ID,
       redirect_uri: this.REDIRECT,
       response_type: 'token',
       scope: this.SCOPE,
       prompt: 'consent',
-      include_granted_scopes: 'true'
+      include_granted_scopes: 'false'
     });
     window.location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + params;
   },
@@ -846,6 +852,13 @@ const GS = {
     const accessToken = params.get('access_token');
     const expiresIn   = parseInt(params.get('expires_in') || '3600');
     if (accessToken) {
+      const expected=sessionStorage.getItem('fja_connect_state');
+      sessionStorage.removeItem('fja_connect_state');
+      if(!expected || params.get('state')!==expected){
+        history.replaceState(null,'',this.REDIRECT);
+        gsShowMsg('Reinicia la conexión desde Google Sheets.','warn');
+        return false;
+      }
       this.token = accessToken;
       this.tokenExpiry = Date.now() + expiresIn * 1000;
       this.saveToken();
@@ -860,6 +873,7 @@ const GS = {
   disconnect() {
     clearIssuer();
     this.token = null; this.tokenExpiry = 0;
+    sessionStorage.removeItem('fja_gs_token');
     localStorage.removeItem('fja_gs_token');
     gsUpdateStatus();
     gsShowMsg('🔌 Desconectado de Google', 'info');
@@ -897,6 +911,7 @@ const GS = {
     const r = await fetch(url, { headers: { Authorization: 'Bearer ' + this.token } });
     if (!r.ok) throw new Error('No se puede acceder a la hoja. Verifica el ID.');
     const meta = await r.json();
+    this.sheetList = meta.sheets.map(s=>s.properties);
     const names = meta.sheets.map(s => s.properties.title);
     const needed = ['FACTURAS', 'CLIENTES'];
     const missing = needed.filter(n => !names.includes(n));
@@ -931,7 +946,7 @@ const GS = {
           if (v === '') v = null;
           // Numeric fields
           if (['Ano','Horas','PrecioHora','BaseImponible','IVA','RetencionPct','RetencionEUR','Total'].includes(h)) {
-            v = v !== null ? parseFloat(v) || null : null;
+            v = v !== null && Number.isFinite(Number(String(v).replace(',','.'))) ? Number(String(v).replace(',','.')) : null;
             if (h === 'Ano' && v) v = parseInt(v);
           }
           obj[h] = v;
@@ -947,8 +962,30 @@ const GS = {
   },
 
   // ── Write to Sheets ──────────────────────────
+  // Keep the previous state of both ledgers before the first write of each day.
+  async backupLedgers() {
+    const day = new Date().toLocaleDateString('sv-SE');
+    const active=this.sheetList.filter(s=>['FACTURAS','CLIENTES'].includes(s.title));
+    if(active.length!==2)return;
+    const req=[];
+    for(const src of active){
+      const prefix='_FJA_backup_'+src.title+'_';
+      if(this.sheetList.some(s=>s.title===prefix+day))continue;
+      const prior=this.sheetList.filter(s=>s.title.startsWith(prefix)&&/^\d{4}-\d{2}-\d{2}$/.test(s.title.slice(prefix.length))).sort((a,b)=>b.title.localeCompare(a.title));
+      let newSheetId=crypto.getRandomValues(new Uint32Array(1))[0]>>>1;
+      req.push({duplicateSheet:{sourceSheetId:src.sheetId,newSheetId,newSheetName:prefix+day}});
+      req.push({updateSheetProperties:{properties:{sheetId:newSheetId,hidden:true},fields:'hidden'}});
+      for(const old of prior.slice(2))if(old.hidden)req.push({deleteSheet:{sheetId:old.sheetId}});
+    }
+    if(!req.length)return;
+    const result=await fetch('https://sheets.googleapis.com/v4/spreadsheets/'+this.SHEET_ID+':batchUpdate',{
+      method:'POST',headers:{Authorization:'Bearer '+this.token,'Content-Type':'application/json'},body:JSON.stringify({requests:req})
+    });
+    if(!result.ok)throw Error('No se pudo crear la copia previa. Reintenta la sincronización.');
+  },
   async writeAll() {
     await this.ensureSheets();
+    await this.backupLedgers();
     const F_HEADERS = ['NoFactura','Fecha','Vencimiento','Trimestre','Ano','Mes','Cliente','NIF','Concepto','Horas','PrecioHora','BaseImponible','IVA','RetencionPct','RetencionEUR','Total','Estado'];
     const C_HEADERS = ['Codigo','NombreCliente','NIF','Direccion','CPMunicipio','Provincia','Pais','Telefono','Email','Web'];
 
@@ -4142,6 +4179,7 @@ async function doLogin() {
   const entered = await sha256(val);
   const correct = await PWD_HASH;
   if (entered === correct) {
+    document.getElementById('loginPass').value='';
     sessionStorage.setItem('fja_auth', '1');
     rememberInvoiceSession();
     loadIssuer();
@@ -4185,15 +4223,17 @@ function facturaEscapeAttribute(value) {
   return String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 function rememberInvoiceSession() {
+  localStorage.removeItem('fja_invoice_session');
   if(sessionStorage.getItem('fja_auth')!=='1') return;
-  try {localStorage.setItem('fja_invoice_session',JSON.stringify({expires:Date.now()+8*60*60*1000}));}catch(e){}
+  try {sessionStorage.setItem('fja_invoice_session',JSON.stringify({expires:Date.now()+8*60*60*1000}));}catch(e){}
 }
 function restoreInvoiceSession() {
-  if(sessionStorage.getItem('fja_auth')==='1'){rememberInvoiceSession();return;}
+  localStorage.removeItem('fja_invoice_session');
   try {
-    const saved=JSON.parse(localStorage.getItem('fja_invoice_session')||'null');
+    const saved=JSON.parse(sessionStorage.getItem('fja_invoice_session')||'null');
     if(saved?.expires>Date.now() && saved.expires<=Date.now()+8*60*60*1000)sessionStorage.setItem('fja_auth','1');
-  }catch(e){}
+    else sessionStorage.removeItem('fja_auth');
+  }catch(e){sessionStorage.removeItem('fja_auth')}
 }
 function loadCourseDraft() {
   try {
@@ -4302,7 +4342,7 @@ if (sessionStorage.getItem('fja_auth') === '1') {
   setTimeout(() => document.getElementById('loginPass').focus(), 200);
 }
 </script>
-<script src="./cierre.js?v=2"></script>
+<script src="./cierre.js?v=3"></script>
 </body>
 </html>
 
