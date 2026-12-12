@@ -232,7 +232,7 @@ panel.innerHTML=`<style>
 #annual summary{cursor:pointer;font-weight:650;padding:7px}
 #annual pre{white-space:pre-wrap;font:inherit}
 @media(max-width:600px){#annual main{padding:9px}#annual header{padding:10px}#annual .card{padding:10px}}
-</style><header><b>Cierre anual</b><select id="year" aria-label="Ejercicio"></select><button id="leave">Cerrar</button></header><div id="notice" role="status"></div><main></main>`;
+</style><header><b>Cierre anual</b><select id="year" aria-label="Ejercicio"></select><button id="connectSheets" hidden>Reconectar Sheets</button><button id="leave">Cerrar</button></header><div id="notice" role="status"></div><main></main>`;
 const $=s=>panel.querySelector(s),all=s=>[...panel.querySelectorAll(s)],main=$('main');
 const notice=s=>$('#notice').textContent=s;
 const btn=(a,label,primary=false)=>`<button data-act="${a}" class="${primary?'primary':''}">${label}</button>`;
@@ -243,8 +243,8 @@ const key=g=>year+'_'+g.id;
 const prefs=g=>store[key(g)]||{};
 const template=g=>({...defaults,...store.global,...store['perfil_'+g.id]});
 const api=async(path,method='GET',body)=>{
- if(!GS.isAuthed()||GS.SHEET_ID!==source)throw Error('Vuelve a conectar la hoja antes de guardar.');
- const res=await fetch('https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(source)+path,{method,headers:{Authorization:'Bearer '+GS.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+ if(GS.SHEET_ID!==source)throw Error('Vuelve a conectar la hoja antes de guardar.');
+ const res=await GS.request('https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(source)+path,{method,headers:{Authorization:'Bearer '+GS.token,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
  if(!res.ok)throw Error('Sheets ('+res.status+'). Revisa la conexión antes de continuar.');
  return res.json();
 };
@@ -578,7 +578,7 @@ function security(){
  tab='security';
  main.innerHTML=bar()+`<div class="card"><h2>Sesión y recuperación</h2><p>Antes de la primera escritura diaria en las facturas o clientes, Sheets conserva una copia oculta de ambas pestañas. Se retienen los tres últimos días con escrituras. La copia JSON contiene datos privados. Guárdala en un lugar seguro. Incluye facturas, clientes, plantillas y seguimiento disponibles, sin credenciales.</p>
  <div class="bar">${btn('backup','Descargar copia JSON')}</div>
- <label>Bloquear tras inactividad <select id="idle">${options(['Desactivado','15 min','30 min','60 min'],localStorage.getItem('fja_idle')||'30 min')}</select></label>
+ <label>Bloquear tras inactividad <select id="idle">${options(['Desactivado','15 min','30 min','60 min','120 min','240 min','480 min'],localStorage.getItem('fja_idle')||'480 min')}</select></label>
  <p>Bloquear pide de nuevo la contraseña y conserva el trabajo guardado. Cerrar sesión compara los registros con Sheets antes de limpiar la copia local. Guarda antes cualquier formulario abierto.</p><div class="bar">${btn('lock','Bloquear')}${btn('logout','Cerrar sesión y limpiar')}</div></div>`;
 }
 const projected=(rows,keys)=>JSON.stringify(rows.map(r=>keys.map(k=>String(r[k]??''))));
@@ -610,14 +610,41 @@ window.addEventListener('storage',e=>{
 let timer;
 function resetTimer(){
  clearTimeout(timer);
- const n=parseInt(localStorage.getItem('fja_idle')||'30');
+ const n=parseInt(localStorage.getItem('fja_idle')||'480');
+ if(sessionStorage.getItem('fja_auth')==='1')rememberInvoiceSession();
  if(n>0)timer=setTimeout(()=>{if(busy||dirty||GS.syncing)resetTimer();else if(sessionStorage.getItem('fja_auth')==='1')lock()},n*60000);
 }
 for(const ev of ['pointerdown','keydown','input'])window.addEventListener(ev,resetTimer,{passive:true});
 resetTimer();
 function selected(){return groups.filter(g=>selection.has(g.id))}
 function discard(){if(dirty&&!confirm('¿Descartar los cambios sin guardar?'))return false;dirty=false;return true}
+async function reconnect(){
+ if(!await GS.resume())throw Error('Google no pudo renovar el acceso. Pulsa Reconectar Sheets y permite la ventana de Google.');
+ if(!cloud){
+  const fresh=await readStore();
+  if(dirty&&fresh.rev!==revision)throw Error('El cierre se abrió sin conexión y hay datos en Sheets. Conserva tus cambios y revisa la versión guardada antes de continuar.');
+  store=fresh.data;revision=fresh.rev;cloud=true;
+  if(!dirty)dashboard();
+ }
+ notice('Conexión con Sheets recuperada.');
+}
+function connectionStatus(){
+ const b=$('#connectSheets');
+ b.hidden=GS.isAuthed()&&cloud;
+ b.textContent=GS.renewal?'Renovando…':'Reconectar Sheets';
+ b.disabled=!!GS.renewal||busy;
+}
+document.addEventListener('fja-sheets-status',connectionStatus);
+$('#connectSheets').onclick=()=>run(reconnect);
 async function act(a){
+ if(['fix','reset','saveTpl','inherit','track','draft','send','self','test','auth','logout'].includes(a)||/^(addpart|delpart)-/.test(a)){
+  if(!GS.isAuthed()||!cloud){
+    const wasOffline=!cloud;
+    await reconnect();
+    if(wasOffline&&!dirty)return;
+    if(['auth','test','self'].includes(a)){notice('Sheets conectado. Pulsa otra vez para abrir Gmail.');return}
+  }
+ }
  const g=current;
  if(['list','stats','global','personal','security','back'].includes(a)||a.startsWith('open-')){if(!discard())return}
  else if(dirty&&!['saveTpl','fix','track','reset','inherit'].includes(a))throw Error('Guarda los cambios antes de continuar.');
@@ -667,7 +694,7 @@ async function act(a){
 async function run(fn){
  if(busy)return;busy=true;main.inert=true;$('#year').disabled=true;
  try{await fn()}catch(e){notice(e.message||'Operación interrumpida. Revisa el estado antes de reintentar.');console.error(e.name)}
- finally{busy=false;main.inert=false;$('#year').disabled=false}
+ finally{busy=false;main.inert=false;$('#year').disabled=false;connectionStatus()}
 }
 main.onclick=e=>{const b=e.target.closest('[data-act]');if(b)run(()=>act(b.dataset.act))};
 main.oninput=e=>{
@@ -702,6 +729,7 @@ async function open(){
  panel.showModal();notice('Leyendo configuración privada…');
  await run(async()=>{
   source=GS.SHEET_ID;cloud=false;store={};revision=0;
+  if(!GS.isAuthed()&&GS.remembered())await GS.resume();
   try{
    const fresh=await readStore();store=fresh.data;revision=fresh.rev;cloud=true;
    notice('Google Sheets · '+(revision?'Plantillas y seguimiento disponibles':'La primera vez que guardes se creará CIERRE_ANUAL.'));

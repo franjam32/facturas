@@ -2,6 +2,19 @@
 <html lang="es">
 <head>
 <meta charset="UTF-8">
+<script>
+// Only the same-origin parent which initiated this request can receive its result.
+if(window.parent!==window){
+  const params=new URLSearchParams(location.hash.slice(1));
+  if(params.has('state')){
+    history.replaceState(null,'',location.pathname);
+    window.parent.postMessage({type:'fja:renew',state:params.get('state'),
+      access_token:params.get('access_token'),expires_in:params.get('expires_in'),scope:params.get('scope')},location.origin);
+    window.stop();
+  }
+}
+</script>
+<script async id="fja-gis" src="https://accounts.google.com/gsi/client" onerror="this.remove()"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -497,7 +510,7 @@ select.form-select option { background: #1a1a1e; }
       <button id="gsBtnSync" onclick="GS.syncFromSheets().then(gsRefreshModalState)" style="display:none;align-items:center;justify-content:center;gap:8px;width:100%;padding:12px;border-radius:10px;background:rgba(0,212,161,.15);color:var(--accent);border:1px solid rgba(0,212,161,.3);font-family:var(--sans);font-size:13px;font-weight:700;cursor:pointer;">
         🔄 Sincronizar desde Sheets
       </button>
-      <button id="gsBtnPush" onclick="GS.pushToSheets().then(gsRefreshModalState)" style="display:none;align-items:center;justify-content:center;gap:8px;width:100%;padding:12px;border-radius:10px;background:rgba(66,133,244,.15);color:#4285f4;border:1px solid rgba(66,133,244,.3);font-family:var(--sans);font-size:13px;font-weight:700;cursor:pointer;">
+      <button id="gsBtnPush" onclick="GS.pushToSheets(true).then(gsRefreshModalState)" style="display:none;align-items:center;justify-content:center;gap:8px;width:100%;padding:12px;border-radius:10px;background:rgba(66,133,244,.15);color:#4285f4;border:1px solid rgba(66,133,244,.3);font-family:var(--sans);font-size:13px;font-weight:700;cursor:pointer;">
         ☁️ Subir datos locales a Sheets
       </button>
       <button id="gsBtnDisconnect" onclick="GS.disconnect();gsRefreshModalState()" style="display:none;align-items:center;justify-content:center;gap:8px;width:100%;padding:12px;border-radius:10px;background:rgba(255,90,90,.1);color:var(--danger);border:1px solid rgba(255,90,90,.2);font-family:var(--sans);font-size:13px;font-weight:600;cursor:pointer;">
@@ -761,7 +774,7 @@ async function loadIssuer() {
   }
 }
 function issuerReady() {
-  if (!GS.isAuthed()) clearIssuer();
+  if (!GS.isAuthed() && !GS.remembered()) clearIssuer();
   if (EMISOR) return true;
   gsShowMsg(issuerStatus,'warn');
 
@@ -777,16 +790,13 @@ function loadData() {
   } catch(e) {}
   return null;
 }
-function saveData() {
-  try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
-}
+
 
 // ══════════════════════════════════════════════
 // GOOGLE SHEETS SYNC
 // ══════════════════════════════════════════════
 // GS sync state flags — declared before GS object so methods can reference them
-let _gsSyncInProgress = false;
-let _gsPushTimer = null;
+
 
 const GS = {
   // ── Config ──────────────────────────────────
@@ -802,6 +812,132 @@ const GS = {
   lastSync: null,
   pendingWrite: false,
 
+  // Renew only an existing grant. Background requests never ask for new permissions.
+  generation: 0,
+  renewal: null,
+  retryAt: 0,
+  remembered() {
+    return localStorage.getItem('fja_sheets_active')===this.SHEET_ID;
+  },
+  hint() {
+    return EMISOR?.contacto?.match(/[\w.+-]+@[\w.-]+\.[a-z]+/i)?.[0] || '';
+  },
+  async renew(interactive=false) {
+    if(!this.CLIENT_ID||!this.SHEET_ID||sessionStorage.getItem('fja_auth')!=='1')return false;
+    if(this.renewal)return this.renewal;
+    if(!interactive&&(!this.remembered()||Date.now()<this.retryAt||!navigator.onLine))return false;
+    const generation=this.generation, sheet=this.SHEET_ID,client=this.CLIENT_ID;
+    const valid=()=>generation===this.generation&&sheet===this.SHEET_ID&&client===this.CLIENT_ID&&sessionStorage.getItem('fja_auth')==='1';
+    this.renewal=(async()=>{
+      try{
+        const result=await (interactive?this.popupGrant():this.silentGrant());
+        if(!valid()||!result.access_token||!(Number(result.expires_in)>60))throw Error('Sesión no disponible');
+        if(result.scope&&!result.scope.split(' ').includes(this.SCOPE))throw Error('Falta el permiso de Sheets');
+        const res=await fetch('https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(sheet)+'?fields=spreadsheetId',
+          {headers:{Authorization:'Bearer '+result.access_token}});
+        if(!res.ok||(await res.json()).spreadsheetId!==sheet||!valid())throw Error('No se pudo verificar el acceso a tu hoja');
+        this.token=result.access_token;
+        this.tokenExpiry=Date.now()+Number(result.expires_in)*1000;
+        this.saveToken();
+        this.retryAt=0;
+        if(!EMISOR)await loadIssuer();
+        return valid()&&this.isAuthed();
+      }catch(e){
+        if(valid()){
+          this.retryAt=Date.now()+120000;
+          if(interactive)gsShowMsg(e.message||'No se pudo renovar Google Sheets','warn');
+        }
+        return false;
+      }finally{
+        this.renewal=null;
+        gsUpdateStatus();gsRefreshModalState();
+      }
+    })();
+    gsUpdateStatus();
+    return this.renewal;
+  },
+  silentGrant(){
+    return new Promise((resolve,reject)=>{
+      const state=crypto.randomUUID();
+      const frame=document.createElement('iframe');
+      frame.hidden=true;frame.title='Renovación de Google Sheets';
+      const params=new URLSearchParams({client_id:this.CLIENT_ID,redirect_uri:this.REDIRECT,
+        response_type:'token',scope:this.SCOPE,prompt:'none',include_granted_scopes:'false',state});
+      if(this.hint())params.set('login_hint',this.hint());
+      const finish=result=>{
+        clearTimeout(timeout);window.removeEventListener('message',receive);frame.remove();
+        if(result?.access_token)resolve(result);else reject(Error('Google requiere confirmación'));
+      };
+      const receive=e=>{
+        if(e.origin!==location.origin||e.source!==frame.contentWindow||e.data?.type!=='fja:renew'||e.data.state!==state)return;
+        finish(e.data);
+      };
+      const timeout=setTimeout(()=>finish(null),9000);
+      window.addEventListener('message',receive);
+      frame.src='https://accounts.google.com/o/oauth2/v2/auth?'+params;
+      document.body.append(frame);
+    });
+  },
+  popupGrant(){
+    return new Promise((resolve,reject)=>{
+      if(!window.google?.accounts?.oauth2){
+        reject(Error('Google no está cargado. Usa Conectar en la configuración de Sheets.'));return;
+      }
+      const fail=()=>reject(Error('Google no completó la conexión. Permite ventanas emergentes y vuelve a intentarlo.'));
+      const timeout=setTimeout(fail,120000);
+      const client=google.accounts.oauth2.initTokenClient({client_id:this.CLIENT_ID,scope:this.SCOPE,
+        include_granted_scopes:false,prompt:'',...(this.hint()?{login_hint:this.hint()}:{}),
+        callback:r=>{clearTimeout(timeout);r.access_token?resolve(r):fail()},
+        error_callback:()=>{clearTimeout(timeout);fail()}});
+      client.requestAccessToken();
+    });
+  },
+  async resume(){
+    if(!this.isAuthed()&&!await this.renew(true))return false;
+    if(!EMISOR)await loadIssuer();
+    if(this.pendingWrite)await this.pushToSheets();
+    return this.isAuthed();
+  },
+  async afterLogin(){
+    if(!this.isAuthed()&&this.remembered())await this.renew(false);
+    if(!this.isAuthed())return;
+    if(!EMISOR)await loadIssuer();
+    if(!this.lastSync&&!this.pendingWrite&&!pendingCourseDraft)await this.syncFromSheets();
+  },
+  async keepAlive(){
+    if(document.hidden||sessionStorage.getItem('fja_auth')!=='1')return;
+    if(this.remembered()&&this.tokenExpiry-Date.now()<300000)await this.renew(false);
+    if(this.isAuthed()&&this.pendingWrite&&!this.recovered&&!this.syncing&&navigator.onLine&&Date.now()>this.nextWrite)await this.pushToSheets();
+    gsUpdateStatus();
+  },
+  async request(url,options={}){
+    if(!this.isAuthed()&&!await this.renew(false))throw Error('Renueva Sheets para continuar. Tus cambios siguen aquí.');
+    const send=()=>fetch(url,{...options,headers:{...options.headers,Authorization:'Bearer '+this.token}});
+    const original=this.token;
+    let res=await send();
+    if(res.status===401){
+      if(this.token===original){this.tokenExpiry=0;sessionStorage.removeItem('fja_gs_token')}
+      if(this.isAuthed()||await this.renew(false))res=await send();
+      if(res.status===401){this.tokenExpiry=0;sessionStorage.removeItem('fja_gs_token');gsUpdateStatus()}
+    }
+    return res;
+  },
+  nextWrite:0,
+  editVersion:0,
+  persist(){
+    const payload={facturas:DB.facturas,clientes:DB.clientes};
+    if(this.pendingWrite)payload.pendingSheet=this.recovered?saved.pendingSheet:this.SHEET_ID;
+    try{localStorage.setItem('fja_facturas',JSON.stringify(payload))}
+    catch{gsShowMsg('No se pudo guardar la copia local. No cierres la pestaña.','error')}
+  },
+  changed(){
+    this.editVersion++;
+    this.pendingWrite=true;
+    this.persist();gsUpdateStatus();
+    if(!this.isAuthed()&&this.remembered())this.resume();
+    else if(this.isAuthed())this.pushToSheets();
+  },
+
   // ── Persist config ───────────────────────────
   loadConfig() {
     try {
@@ -811,6 +947,7 @@ const GS = {
     } catch(e) {}
     try {
       const t = JSON.parse(sessionStorage.getItem('fja_gs_token') || localStorage.getItem('fja_gs_token') || '{}');
+      if(t.token)localStorage.setItem('fja_sheets_active',this.SHEET_ID);
       if (t.token && t.expiry && Date.now() < t.expiry - 60000) {
         this.token = t.token;
         this.tokenExpiry = t.expiry;
@@ -823,6 +960,7 @@ const GS = {
     localStorage.setItem('fja_gs_config', JSON.stringify({clientId: this.CLIENT_ID, sheetId: this.SHEET_ID}));
   },
   saveToken() {
+    localStorage.setItem('fja_sheets_active',this.SHEET_ID);
     sessionStorage.setItem('fja_gs_token', JSON.stringify({token: this.token, expiry: this.tokenExpiry}));
     localStorage.removeItem('fja_gs_token');
   },
@@ -840,7 +978,7 @@ const GS = {
       redirect_uri: this.REDIRECT,
       response_type: 'token',
       scope: this.SCOPE,
-      prompt: 'consent',
+      ...(this.hint()?{login_hint:this.hint()}:{}),
       include_granted_scopes: 'false'
     });
     window.location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + params;
@@ -871,6 +1009,8 @@ const GS = {
   },
 
   disconnect() {
+    this.generation++;
+    localStorage.removeItem('fja_sheets_active');
     clearIssuer();
     this.token = null; this.tokenExpiry = 0;
     sessionStorage.removeItem('fja_gs_token');
@@ -882,21 +1022,21 @@ const GS = {
   // ── Sheets API ───────────────────────────────
   async apiGet(range) {
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}/values/${encodeURIComponent(range)}`;
-    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + this.token } });
+    const r = await this.request(url, { headers: { Authorization: 'Bearer ' + this.token } });
     if (!r.ok) throw new Error('Sheets GET error ' + r.status);
     return r.json();
   },
 
   async apiClear(range) {
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}/values/${encodeURIComponent(range)}:clear`;
-    const r = await fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + this.token } });
+    const r = await this.request(url, { method: 'POST', headers: { Authorization: 'Bearer ' + this.token } });
     if (!r.ok) throw new Error('Sheets CLEAR error ' + r.status);
     return r.json();
   },
 
   async apiUpdate(range, values) {
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}/values/${encodeURIComponent(range)}?valueInputOption=RAW`;
-    const r = await fetch(url, {
+    const r = await this.request(url, {
       method: 'PUT',
       headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json' },
       body: JSON.stringify({ range, majorDimension: 'ROWS', values })
@@ -908,7 +1048,7 @@ const GS = {
   async ensureSheets() {
     // Get spreadsheet metadata to check sheet names
     const url = `https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}`;
-    const r = await fetch(url, { headers: { Authorization: 'Bearer ' + this.token } });
+    const r = await this.request(url, { headers: { Authorization: 'Bearer ' + this.token } });
     if (!r.ok) throw new Error('No se puede acceder a la hoja. Verifica el ID.');
     const meta = await r.json();
     this.sheetList = meta.sheets.map(s=>s.properties);
@@ -918,11 +1058,13 @@ const GS = {
     if (missing.length > 0) {
       // Create missing sheets
       const requests = missing.map(title => ({ addSheet: { properties: { title } } }));
-      await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}:batchUpdate`, {
+      const created=await this.request(`https://sheets.googleapis.com/v4/spreadsheets/${this.SHEET_ID}:batchUpdate`, {
         method: 'POST',
         headers: { Authorization: 'Bearer ' + this.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ requests })
       });
+      if(!created.ok)throw Error('No se pudieron crear las pestañas');
+      this.sheetList.push(...(await created.json()).replies.map(x=>x.addSheet.properties));
     }
   },
 
@@ -978,7 +1120,7 @@ const GS = {
       for(const old of prior.slice(2))if(old.hidden)req.push({deleteSheet:{sheetId:old.sheetId}});
     }
     if(!req.length)return;
-    const result=await fetch('https://sheets.googleapis.com/v4/spreadsheets/'+this.SHEET_ID+':batchUpdate',{
+    const result=await this.request('https://sheets.googleapis.com/v4/spreadsheets/'+this.SHEET_ID+':batchUpdate',{
       method:'POST',headers:{Authorization:'Bearer '+this.token,'Content-Type':'application/json'},body:JSON.stringify({requests:req})
     });
     if(!result.ok)throw Error('No se pudo crear la copia previa. Reintenta la sincronización.');
@@ -997,21 +1139,34 @@ const GS = {
     const fRows = [F_HEADERS, ...DB.facturas.map(f => toRow(f, F_HEADERS))];
     const cRows = [C_HEADERS, ...DB.clientes.map(c => toRow(c, C_HEADERS))];
 
-    await Promise.all([
-      this.apiClear('FACTURAS!A:Q').then(() => this.apiUpdate('FACTURAS!A1', fRows)),
-      this.apiClear('CLIENTES!A:J').then(() => this.apiUpdate('CLIENTES!A1', cRows))
-    ]);
+    // Both ledgers change in one request. A failed authorization cannot leave empty tabs.
+    const requests=[];
+    for(const [name,values] of [['FACTURAS',fRows],['CLIENTES',cRows]]){
+      const sheet=this.sheetList.find(s=>s.title===name);
+      const oldSize=sheet.gridProperties.rowCount;
+      if(values.length>oldSize)requests.push({appendDimension:{sheetId:sheet.sheetId,dimension:'ROWS',length:values.length-oldSize}});
+      requests.push({updateCells:{range:{sheetId:sheet.sheetId,startRowIndex:0,endRowIndex:Math.max(oldSize,values.length),
+        startColumnIndex:0,endColumnIndex:values[0].length},fields:'userEnteredValue',
+        rows:values.map(row=>({values:row.map(value=>({userEnteredValue:{stringValue:String(value)}}))}))}});
+    }
+    const result=await this.request('https://sheets.googleapis.com/v4/spreadsheets/'+this.SHEET_ID+':batchUpdate',{
+      method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({requests})});
+    if(!result.ok)throw Error('Sheets no aceptó los cambios ('+result.status+')');
   },
 
   // ── Sync orchestration ───────────────────────
   async syncFromSheets() {
-    loadIssuer();
+    if(this.syncing)return;
+    if(this.pendingWrite){gsShowMsg('Hay cambios locales pendientes. Revisa antes de subirlos a Sheets.','warn');return}
+    const version=this.editVersion;
+    if(!EMISOR)loadIssuer();
     if (!this.isAuthed() || !this.SHEET_ID) return;
     this.syncing = true;
-    _gsSyncInProgress = true;
+
     gsUpdateStatus();
     try {
       const remote = await this.readAll();
+      if(version!==this.editVersion||this.pendingWrite)throw Error("Se conservan los cambios locales pendientes.");
       if (remote.facturas.length > 0 || remote.clientes.length > 0) {
         DB.facturas = remote.facturas;
         DB.clientes = remote.clientes;
@@ -1039,20 +1194,35 @@ const GS = {
       gsShowMsg('❌ ' + (e.message || String(e)), 'error');
     }
     this.syncing = false;
-    _gsSyncInProgress = false;
+
+    gsUpdateStatus();
+    if(this.pendingWrite&&!this.recovered)this.pushToSheets();
   },
 
-  async pushToSheets() {
-    if (!this.isAuthed() || !this.SHEET_ID) return;
-    this.syncing = true; gsUpdateStatus();
-    try {
-      await this.writeAll();
-      this.lastSync = new Date();
-      gsShowMsg('✅ Guardado en Google Sheets', 'ok');
-    } catch(e) {
-      gsShowMsg('❌ Error al guardar: ' + e.message, 'error');
+  async pushToSheets(manual=false) {
+    if(this.syncing||!this.SHEET_ID)return;
+    if(this.recovered&&saved?.pendingSheet!==this.SHEET_ID){gsShowMsg('Hay cambios de otra hoja. Revisa la configuración.','warn');return}
+    if(this.recovered){
+      if(!manual||!confirm('Quedaron cambios sin sincronizar. ¿Sustituir las facturas y clientes de Sheets por la copia de este navegador?'))return;
+      this.recovered=false;
     }
-    this.syncing = false; gsUpdateStatus();
+    if(!this.isAuthed())return;
+    const version=this.editVersion;
+    this.syncing=true;gsUpdateStatus();
+    try{
+      await this.writeAll();
+      this.lastSync=new Date();
+      if(version===this.editVersion){
+        this.pendingWrite=false;this.persist();
+        gsShowMsg('✅ Guardado en Google Sheets','ok');
+      }
+    }catch(e){
+      this.nextWrite=Date.now()+120000;
+      gsShowMsg('Pendiente de sincronizar. '+e.message,'error');
+    }finally{
+      this.syncing=false;gsUpdateStatus();
+      if(version!==this.editVersion&&this.isAuthed())this.pushToSheets();
+    }
   }
 };
 
@@ -1063,18 +1233,28 @@ function gsUpdateStatus() {
   const authed = GS.isAuthed();
   const configured = GS.CLIENT_ID && GS.SHEET_ID;
   let icon, color, text;
-  if (GS.syncing) {
+  if (GS.renewal&&!authed) {
+    icon='⏳';color='var(--warn)';text='Renovando Sheets…';
+  } else if (GS.pendingWrite&&!GS.syncing) {
+    icon='⚠️';color='var(--warn)';text=authed?'Pendiente de subir':'Reconectar Sheets';
+  } else if (GS.syncing) {
     icon = '⏳'; color = 'var(--warn)'; text = 'Sincronizando…';
   } else if (authed && configured) {
     icon = '☁️'; color = 'var(--accent)';
     text = 'Google Sheets' + (GS.lastSync ? ' · ' + GS.lastSync.toLocaleTimeString('es-ES', {hour:'2-digit',minute:'2-digit'}) : '');
   } else if (configured && !authed) {
-    icon = '🔌'; color = 'var(--warn)'; text = 'Sin conectar';
+    icon = '🔌'; color = 'var(--warn)'; text = GS.remembered()?'Reconectar Sheets':'Sin conectar';
   } else {
     icon = '💾'; color = 'var(--muted)'; text = 'Solo local';
   }
   bar.innerHTML = `<span style="font-size:13px">${icon}</span><span style="font-size:11px;color:${color};font-family:var(--mono)">${text}</span>`;
-  bar.onclick = () => openGSModal();
+  bar.onclick = async () => {
+    if(!GS.isAuthed()&&GS.remembered()){
+      if(!await GS.resume()||GS.recovered)openGSModal();
+      else if(!GS.lastSync&&!GS.pendingWrite&&!document.querySelector('#screen-nueva.active,#editOverlay.open'))await GS.syncFromSheets();
+    }else openGSModal();
+  };
+  document.dispatchEvent(new Event('fja-sheets-status'));
 }
 
 function gsShowMsg(msg, type='info') {
@@ -1108,30 +1288,32 @@ function gsRefreshModalState() {
 }
 
 function gsSaveConfigAndConnect() {
+  if(GS.pendingWrite && GS.SHEET_ID!==document.getElementById('gsSheetId').value.trim()){gsShowMsg('Guarda los cambios pendientes antes de cambiar de hoja.','warn');return}
   GS.CLIENT_ID = document.getElementById('gsClientId').value.trim();
   GS.SHEET_ID  = document.getElementById('gsSheetId').value.trim();
   GS.saveConfig();
   if (!GS.CLIENT_ID) { gsShowMsg('⚠️ Introduce el Client ID', 'warn'); return; }
   if (!GS.SHEET_ID)  { gsShowMsg('⚠️ Introduce el ID de la hoja', 'warn'); return; }
-  GS.connect();
+  if(window.google?.accounts?.oauth2){
+    GS.renew(true).then(async ok=>{
+      if(!ok)return;
+      if(GS.recovered){gsShowMsg('Hay cambios pendientes. Revisa la copia local antes de subirla.','warn');return}
+      closeGSModal();
+      if(GS.pendingWrite)await GS.pushToSheets();
+      else if(!GS.lastSync)await GS.syncFromSheets();
+    });
+  }else GS.connect();
 }
 
 function gsSaveConfig() {
+  if(GS.pendingWrite && GS.SHEET_ID!==document.getElementById('gsSheetId').value.trim()){gsShowMsg('Guarda los cambios pendientes antes de cambiar de hoja.','warn');return}
   GS.CLIENT_ID = document.getElementById('gsClientId').value.trim();
   GS.SHEET_ID  = document.getElementById('gsSheetId').value.trim();
   GS.saveConfig(); gsUpdateStatus();
   gsShowMsg('✅ Configuración guardada', 'ok');
 }
 
-// Patch saveData to also push to Sheets (debounced)
-const _origSaveData = saveData;
-function saveData() {
-  _origSaveData();
-  if (GS.isAuthed() && GS.SHEET_ID && !_gsSyncInProgress) {
-    clearTimeout(_gsPushTimer);
-    _gsPushTimer = setTimeout(() => GS.pushToSheets(), 1500);
-  }
-}
+function saveData() { GS.changed(); }
 
 const SEED_FACTURAS = [];
 
@@ -1988,12 +2170,9 @@ function toggleEstado(idx) {
   f.Estado = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
 
   // Save locally
-  try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
+  saveData();
 
-  // Push immediately to Sheets (no debounce)
-  if (GS.isAuthed() && GS.SHEET_ID) {
-    GS.pushToSheets();
-  }
+
 
   renderFacturas();
   gsShowMsg((f.Estado === 'Cobrada' ? '✅' : f.Estado === 'Cancelada' ? '❌' : '⏳') + ' ' + f.NoFactura + ' → ' + f.Estado, 'ok');
@@ -2604,8 +2783,7 @@ function saveEdit() {
     f.Trimestre     = getTrim(fecha);
     f.Ano           = getAno(fecha);
 
-    try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
-    if (GS.isAuthed() && GS.SHEET_ID) GS.pushToSheets();
+    saveData();
 
     closeEdit();
     renderFacturas();
@@ -2622,8 +2800,7 @@ function saveEdit() {
     c.Telefono      = document.getElementById('cTel').value;
     c.Email         = document.getElementById('cEmail').value;
 
-    try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
-    if (GS.isAuthed() && GS.SHEET_ID) GS.pushToSheets();
+    saveData();
 
     closeEdit();
     renderClientes();
@@ -2642,8 +2819,7 @@ function saveEdit() {
       Email: document.getElementById('cEmail').value,
       Web: null
     });
-    try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
-    if (GS.isAuthed() && GS.SHEET_ID) GS.pushToSheets();
+    saveData();
     closeEdit();
     renderClientes();
     gsShowMsg('✅ Cliente creado', 'ok');
@@ -2780,6 +2956,12 @@ function recalcNueva() {
 
 let _guardandoFactura = false;
 function guardarNueva() {
+  if(!GS.isAuthed()&&GS.remembered()){
+    if(GS.savingAfterRenewal)return;
+    GS.savingAfterRenewal=true;
+    GS.resume().then(ok=>{if(ok&&document.getElementById('screen-nueva').classList.contains('active'))guardarNueva()}).finally(()=>GS.savingAfterRenewal=false);
+    return;
+  }
   if (!issuerReady()) return;
   if (_guardandoFactura) return;
   _guardandoFactura = true;
@@ -2832,12 +3014,9 @@ function guardarNueva() {
   sessionStorage.removeItem('fja_pending_course');
 
   // 1. Guardar local siempre
-  try { localStorage.setItem('fja_facturas', JSON.stringify({facturas: DB.facturas, clientes: DB.clientes})); } catch(e) {}
+  saveData();
 
-  // 2. Push inmediato a Sheets (sin debounce)
-  if (GS.isAuthed() && GS.SHEET_ID) {
-    GS.pushToSheets();
-  }
+
 
   gsShowMsg('✅ Factura ' + nf.NoFactura + ' guardada', 'ok');
 
@@ -4183,6 +4362,7 @@ async function doLogin() {
     sessionStorage.setItem('fja_auth', '1');
     rememberInvoiceSession();
     loadIssuer();
+    if(!pendingCourseDraft)GS.afterLogin();
     openPendingCourseInvoice();
     document.getElementById('loginScreen').classList.add('hidden');
     document.getElementById('loginError').textContent = '';
@@ -4277,10 +4457,11 @@ async function openPendingCourseInvoice() {
   const {key,draft}=pendingCourseDraft;
   await requestCourseGoogleSession(key);
   loadIssuer();
-  if(GS.isAuthed() && GS.SHEET_ID) {
+  if(GS.isAuthed() && GS.SHEET_ID && !GS.pendingWrite) {
     try {
       // Read before proposing an invoice number/client; no write on opening.
       const remote=await GS.readAll();
+      if(GS.pendingWrite)throw Error('Cambios locales pendientes');
       DB.facturas=remote.facturas;DB.clientes=remote.clientes;
       localStorage.setItem('fja_facturas',JSON.stringify({facturas:DB.facturas,clientes:DB.clientes}));
     } catch(e) {gsShowMsg('No se pudo actualizar Google. Revisa número y cliente antes de guardar.','warn');}
@@ -4314,6 +4495,12 @@ restoreInvoiceSession();
 
 // 1. Load GS config + token from localStorage
 GS.loadConfig();
+GS.pendingWrite=GS.recovered=!!saved?.pendingSheet;
+setInterval(()=>GS.keepAlive(),45000);
+window.addEventListener('online',()=>{GS.retryAt=0;GS.nextWrite=0;GS.keepAlive()});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)GS.keepAlive()});
+window.addEventListener('pageshow',()=>GS.keepAlive());
+
 
 // 2. Load saved theme
 loadTheme();
@@ -4336,13 +4523,15 @@ if (sessionStorage.getItem('fja_auth') === '1') {
     setTimeout(() => GS.syncFromSheets(), 1500);
   } else if (_gsCallbackHandled && GS.SHEET_ID) {
     setTimeout(() => GS.syncFromSheets(), 1000);
+  } else if(GS.remembered()) {
+    GS.renew(false).then(ok=>{if(ok&&!GS.pendingWrite)GS.syncFromSheets()});
   }
 } else {
   document.getElementById('loginScreen').classList.remove('hidden');
   setTimeout(() => document.getElementById('loginPass').focus(), 200);
 }
 </script>
-<script src="./cierre.js?v=5"></script>
+<script src="./cierre.js?v=6"></script>
 </body>
 </html>
 
