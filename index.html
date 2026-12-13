@@ -1337,6 +1337,8 @@ const eur = v => {
   const intFmt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
   return sign + intFmt + ',' + decPart + ' €';
 };
+const localInvoiceDate=d=>[d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+const invoiceMoney=v=>Math.sign(v)*Math.round(Math.abs(v)*100+1e-7)/100;
 const fmtDate = d => {
   if (!d || d === '1970-01-01') return '—';
   const s = d.substring(0,10);
@@ -2773,10 +2775,10 @@ function saveEdit() {
     f.Cliente       = document.getElementById('editCliente').value;
     f.NIF           = document.getElementById('editNIF').value;
     f.Concepto      = conceptoStr;
-    f.BaseImponible = base;
+    f.BaseImponible = invoiceMoney(base);
     f.RetencionPct  = retPct / 100;
-    f.RetencionEUR  = -ret;
-    f.Total         = base - ret;
+    f.RetencionEUR  = invoiceMoney(-ret);
+    f.Total         = invoiceMoney(base - ret);
     f.IVA           = 0;
     f.Estado        = document.getElementById('editEstado').value;
     f.Mes           = getMes(fecha);
@@ -2835,8 +2837,8 @@ function renderNueva() {
   nuevaConceptos = [{desc:'', qty:'1', precio:'', base:''}];
   const year = new Date().getFullYear();
   const nextNum = nextInvoiceNum(year);
-  const today = new Date().toISOString().substring(0,10);
-  const venc = new Date(Date.now() + 30*24*60*60*1000).toISOString().substring(0,10);
+  const today = localInvoiceDate(new Date());
+  const dueDate=new Date();dueDate.setDate(dueDate.getDate()+30);const venc=localInvoiceDate(dueDate);
   const clientesOpts = ['', ...DB.clientes.slice().sort((a,b)=>(a.NombreCliente||'').localeCompare(b.NombreCliente||''))]
     .map(c => c ? `<option value="${c.NombreCliente}">${c.NombreCliente}</option>` : '<option value="">— Seleccionar cliente —</option>')
     .join('');
@@ -3002,11 +3004,11 @@ function guardarNueva() {
     Concepto: conceptoStr,
     Horas: null,
     PrecioHora: null,
-    BaseImponible: base,
+    BaseImponible: invoiceMoney(base),
     IVA: 0,
     RetencionPct: retPct / 100,
-    RetencionEUR: -ret,
-    Total: base - ret,
+    RetencionEUR: invoiceMoney(-ret),
+    Total: invoiceMoney(base - ret),
     Estado: 'Emitida'
   };
 
@@ -4152,7 +4154,7 @@ function _doExportExcel() {
   XLSX.utils.book_append_sheet(wb, wsInf, 'Informe');
 
   // ── Download ──────────────────────────────────
-  const today = new Date().toISOString().substring(0,10);
+  const today = localInvoiceDate(new Date());
   const filename = `FacturasAutonomo_${today}.xlsx`;
   XLSX.writeFile(wb, filename, { bookType:'xlsx', type:'binary', cellStyles:true });
 }
@@ -4189,8 +4191,8 @@ function importFacturas(input) {
         const get = (...keys) => { for (const k of keys) { if (r[k] !== undefined && r[k] !== '') return r[k]; } return null; };
         const fecha = get('Fecha','fecha','FECHA','Date','date');
         const venc  = get('Vencimiento','vencimiento','VENCIMIENTO');
-        const fStr = fecha instanceof Date ? fecha.toISOString().substring(0,10) : (fecha ? String(fecha).substring(0,10) : null);
-        const vStr = venc instanceof Date  ? venc.toISOString().substring(0,10)  : (venc  ? String(venc).substring(0,10)  : null);
+        const fStr = fecha instanceof Date ? localInvoiceDate(fecha) : (fecha ? String(fecha).substring(0,10) : null);
+        const vStr = venc instanceof Date  ? localInvoiceDate(venc)  : (venc  ? String(venc).substring(0,10)  : null);
         const base  = parseFloat(get('BaseImponible','base_imponible','Base Imp.','BaseImp','base','BASEIMPONIBLE')) || 0;
         const ret   = parseFloat(get('RetencionEUR','retencion_eur','Retención','Retencion','RetencionEUR')) || 0;
         const total = parseFloat(get('Total','total','TOTAL','Total Neto')) || 0;
@@ -4531,7 +4533,7 @@ if (sessionStorage.getItem('fja_auth') === '1') {
   setTimeout(() => document.getElementById('loginPass').focus(), 200);
 }
 </script>
-<script src="./cierre.js?v=6"></script>
+<script src="./cierre.js?v=7"></script>
 </body>
 </html>
 
